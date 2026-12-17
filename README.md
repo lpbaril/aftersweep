@@ -1,3 +1,5 @@
+<p align="center"><img src="Resources/AppIcon.png" width="128" alt="The Aftersweep icon: a broom sweeping up two small leftover squares"></p>
+
 # Aftersweep
 
 A Mac cleanup app that sweeps up after your apps and your AI coding agents.
