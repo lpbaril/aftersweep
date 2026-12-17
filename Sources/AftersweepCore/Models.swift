@@ -5,11 +5,15 @@ public struct Layout: Sendable {
     public let home: URL
     public let systemLibrary: URL
     public let appRoots: [URL]
+    /// Whether to ask macOS for an app's display name (localized, as Finder shows it). Asking registers the
+    /// app with macOS, which is harmless for real apps but leaves fake test apps in macOS's app list.
+    public let asksMacOSForAppNames: Bool
 
-    public init(home: URL, systemLibrary: URL, appRoots: [URL]) {
+    public init(home: URL, systemLibrary: URL, appRoots: [URL], asksMacOSForAppNames: Bool = true) {
         self.home = home
         self.systemLibrary = systemLibrary
         self.appRoots = appRoots.map { $0 }
+        self.asksMacOSForAppNames = asksMacOSForAppNames
     }
 
     public static var live: Layout {

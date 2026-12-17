@@ -1,10 +1,12 @@
 import Foundation
 
 public enum AppCatalog {
-    public static func readApp(at url: URL) -> AppInfo? {
+    /// - Parameter asksMacOSForName: use macOS's display name (localized, as Finder shows it) instead of the
+    ///   file name. Asking registers the app with macOS, so fake apps in tests pass false.
+    public static func readApp(at url: URL, asksMacOSForName: Bool = true) -> AppInfo? {
         guard url.pathExtension == "app" else { return nil }
         let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
-        let display = FileManager.default.displayName(atPath: url.path)
+        let display = asksMacOSForName ? FileManager.default.displayName(atPath: url.path) : url.lastPathComponent
         let name = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
         return AppInfo(
             url: url,
@@ -24,10 +26,10 @@ public enum AppCatalog {
         for root in layout.appRoots {
             for child in fm.children(of: root) {
                 if child.pathExtension == "app" {
-                    if let a = readApp(at: child) { out.append(a) }
+                    if let a = readApp(at: child, asksMacOSForName: layout.asksMacOSForAppNames) { out.append(a) }
                 } else if fm.isDirectory(child) {
                     for inner in fm.children(of: child) where inner.pathExtension == "app" {
-                        if let a = readApp(at: inner) { out.append(a) }
+                        if let a = readApp(at: inner, asksMacOSForName: layout.asksMacOSForAppNames) { out.append(a) }
                     }
                 }
             }

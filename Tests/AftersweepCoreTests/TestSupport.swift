@@ -14,7 +14,7 @@ final class FakeMac {
         root = URL(fileURLWithPath: realpath(tmp.path, nil).map { String(cString: $0) } ?? tmp.path)
         let home = root.appendingPathComponent("home")
         layout = Layout(home: home, systemLibrary: root.appendingPathComponent("Library"),
-                        appRoots: [root.appendingPathComponent("Applications")])
+                        appRoots: [root.appendingPathComponent("Applications")], asksMacOSForAppNames: false)
         for d in [home.appendingPathComponent("Library"), layout.systemLibrary, layout.appRoots[0]] {
             try? fm.createDirectory(at: d, withIntermediateDirectories: true)
         }
