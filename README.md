@@ -2,6 +2,8 @@
 
 # Aftersweep
 
+[![Checks](https://github.com/lpbaril/aftersweep/actions/workflows/checks.yml/badge.svg)](https://github.com/lpbaril/aftersweep/actions/workflows/checks.yml)
+
 A Mac cleanup app that sweeps up after your apps and your AI coding agents.
 
 Aftersweep finds what deleted apps left in your Library folders, caches and build output you can safely
@@ -63,6 +65,7 @@ cd aftersweep
 ```
 
 Run the tests with `swift test`. They work only on temporary folders and a fake Trash, never on your files.
+GitHub runs the same tests and the release build on every push and pull request.
 
 ## Full Disk Access
 
