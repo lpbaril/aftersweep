@@ -1,0 +1,45 @@
+# Runs the tests and the release build on every push to main and every pull request.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Tests and release build
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show the Swift version
+        run: swift --version
+
+      - name: Run the tests
+        run: swift test
+
+      - name: Build the release app (Apple Silicon and Intel)
+        run: ./build.sh --release
+
+      - name: Check the app
+        run: |
+          lipo -info dist/Aftersweep.app/Contents/MacOS/Aftersweep | grep -q "x86_64 arm64"
+          codesign --verify --deep --strict dist/Aftersweep.app
+          plutil -p dist/Aftersweep.app/Contents/Info.plist | grep -E "Version|Identifier"
+
+      - name: Keep the zip for testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aftersweep-zip
+          path: dist/Aftersweep-*.zip
+          retention-days: 14
