@@ -1,12 +1,26 @@
 #!/bin/bash
-# Builds Aftersweep.app into ./dist. Usage: ./build.sh [--install]   (--install copies it to /Applications)
+# Builds Aftersweep.app into ./dist.
+# Usage: ./build.sh [--install] [--release]
+#   --install  copies the app to /Applications
+#   --release  builds for Apple Silicon and Intel, and zips the app as dist/Aftersweep-<version>.zip
 set -euo pipefail
 cd "$(dirname "$0")"
-swift build -c release
+VERSION=1.0
+INSTALL=0; RELEASE=0
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL=1 ;;
+    --release) RELEASE=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
+BUILD=(swift build -c release)
+[[ $RELEASE == 1 ]] && BUILD+=(--arch arm64 --arch x86_64)
+"${BUILD[@]}"
 APP=dist/Aftersweep.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$(swift build -c release --show-bin-path)/Aftersweep" "$APP/Contents/MacOS/Aftersweep"
+cp "$("${BUILD[@]}" --show-bin-path)/Aftersweep" "$APP/Contents/MacOS/Aftersweep"
 
 ICONSET=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$ICONSET"
@@ -27,7 +41,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>io.github.lpbaril.aftersweep</string>
   <key>CFBundleExecutable</key><string>Aftersweep</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -39,7 +53,13 @@ PLIST
 
 codesign --force --deep --sign - "$APP"
 echo "Built $APP"
-if [[ "${1:-}" == "--install" ]]; then
+if [[ $RELEASE == 1 ]]; then
+  ZIP="dist/Aftersweep-$VERSION.zip"
+  rm -f "$ZIP"
+  ditto -c -k --norsrc --noextattr --noqtn --keepParent "$APP" "$ZIP"
+  echo "Zipped $ZIP"
+fi
+if [[ $INSTALL == 1 ]]; then
   rm -rf /Applications/Aftersweep.app
   cp -R "$APP" /Applications/
   echo "Installed to /Applications/Aftersweep.app"

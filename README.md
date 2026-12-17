@@ -34,28 +34,39 @@ see what went, why, and how to get it back.
 - The cleanup history lives in `~/Library/Application Support/Aftersweep/History`, as `history.jsonl` and a
   readable `history.md`.
 
-## Requirements
+## Download
 
-- macOS 14 Sonoma or later
-- Xcode or the Xcode Command Line Tools (Swift 5.10 or later) to build it
+Aftersweep needs macOS 14 Sonoma or later, on an Apple Silicon or Intel Mac.
 
-## Build and run
+1. Download `Aftersweep-<version>.zip` from the [latest release](https://github.com/lpbaril/aftersweep/releases/latest).
+2. Open the zip and drag **Aftersweep** into your **Applications** folder.
+3. Open Aftersweep. macOS says it can't check the app for malicious software: click **Done**.
+4. Open **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** next to
+   the message about Aftersweep, then confirm with your password.
+
+Aftersweep is free and isn't signed with a paid Apple Developer ID, which is why macOS asks this. You do it
+once for each new version. On macOS 14 you can instead Control-click the app and choose **Open**. If you'd
+rather not, build it yourself from the source below.
+
+## Build from source
+
+You need Xcode or the Xcode Command Line Tools (Swift 5.10 or later).
 
 ```bash
 git clone https://github.com/lpbaril/aftersweep.git
 cd aftersweep
 ./build.sh            # builds dist/Aftersweep.app
 ./build.sh --install  # also copies it to /Applications
+./build.sh --release  # builds for Apple Silicon and Intel and zips it for a release
 ```
 
 Run the tests with `swift test`. They work only on temporary folders and a fake Trash, never on your files.
 
-The app is signed ad hoc, not with a Developer ID, so macOS may refuse to open a copy you didn't build
-yourself. Building from source avoids that.
+## Full Disk Access
 
 To find everything, Aftersweep needs Full Disk Access: open **System Settings → Privacy & Security → Full
 Disk Access** and turn it on for Aftersweep. Without it, Aftersweep still cleans what it can see but misses
-some leftovers.
+some leftovers. After installing a new version you may need to turn it on again.
 
 ## Project layout
 
