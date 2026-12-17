@@ -5,7 +5,8 @@
 #   --release  builds for Apple Silicon and Intel, and zips the app as dist/Aftersweep-<version>.zip
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=1.0
+VERSION=1.1
+BUILD_NUMBER=2
 INSTALL=0; RELEASE=0
 for arg in "$@"; do
   case "$arg" in
@@ -22,14 +23,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$("${BUILD[@]}" --show-bin-path)/Aftersweep" "$APP/Contents/MacOS/Aftersweep"
 
+# The app icon comes from Resources/AppIcon.png (1024x1024, transparent around the tile).
 ICONSET=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$ICONSET"
-swift tools/make-icon.swift "$ICONSET/icon_1024.png"
 for s in 16 32 128 256 512; do
-  sips -z $s $s "$ICONSET/icon_1024.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
-  sips -z $((s*2)) $((s*2)) "$ICONSET/icon_1024.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+  sips -z $s $s Resources/AppIcon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+  sips -z $((s*2)) $((s*2)) Resources/AppIcon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
-rm "$ICONSET/icon_1024.png"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -42,7 +42,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Aftersweep</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>

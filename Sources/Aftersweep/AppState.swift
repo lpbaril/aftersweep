@@ -19,8 +19,8 @@ enum Pane: String, CaseIterable, Identifiable {
         case .overview: "gauge.with.dots.needle.33percent"
         case .uninstaller: "xmark.app"
         case .leftovers: "shippingbox"
-        case .cleanup: "sparkles"
-        case .agentLeftovers: "sparkles.rectangle.stack"
+        case .cleanup: "wind"
+        case .agentLeftovers: "arrow.triangle.branch"
         }
     }
 }

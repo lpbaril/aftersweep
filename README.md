@@ -73,6 +73,7 @@ some leftovers. After installing a new version you may need to turn it on again.
 - `Sources/AftersweepCore`: scanners, safety rules, the removal helper and the cleanup history (no UI).
 - `Sources/Aftersweep`: the SwiftUI app.
 - `Tests/AftersweepCoreTests`: tests that run on a fake Mac in a temporary folder.
+- `Resources/AppIcon.png`: the app icon.
 - `docs`: design notes and implementation plans.
 
 ## License
