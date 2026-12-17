@@ -7,6 +7,8 @@ rebuild, and the git worktrees, task folders and test environments that agents l
 leave behind. Everything it removes goes to the Trash and is written to a cleanup history, so you can always
 see what went, why, and how to get it back.
 
+![Aftersweep's Overview: disk space, the four sections and how it keeps your files safe](docs/screenshot.webp)
+
 ## What it does
 
 - **Uninstaller**: removes an app together with everything it left in your Library folders.
