@@ -210,7 +210,8 @@ const REMOTE_REF_UPDATES: [&str; 5] = ["fetch", "pull", "push", "clone", "update
 /// R16b: every ref under `refs/remotes/<name>/` of the `remotes` used that has a reflog (in the
 /// common git folder, read directly: no git command, no `rev-parse`) must have been last set by a
 /// fetch, pull, push or clone: a ref moved with `update-ref` (empty or custom message) is an
-/// `unverified_remote_ref` problem, as is a reflog that can't be read or parsed. A ref with no
+/// `unverified_remote_ref` problem, as is a reflog that can't be read or parsed, or whose newest
+/// entry doesn't set the ref to what it holds now (R16c: changed by hand). A ref with no
 /// reflog at all is accepted: `clone` writes remote-tracking refs to `packed-refs` without one,
 /// and reftable repositories keep none. A symbolic ref must point inside those same refs. Known
 /// limits: a reflog deleted after `update-ref`, or a forged message (`update-ref -m fetch`), is
@@ -239,7 +240,7 @@ fn verify_remote_refs(
     }
     for line in refs.out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let fields: Vec<&[u8]> = line.split(|b| *b == 0).collect();
-        let [name, _object, symref] = fields[..] else {
+        let [name, object, symref] = fields[..] else {
             f.problems.push(Problem::new(
                 codes::GIT_FAILED,
                 "for-each-ref printed something that was not understood",
@@ -248,7 +249,7 @@ fn verify_remote_refs(
         };
         let name_text = String::from_utf8_lossy(name);
         let trusted = if symref.is_empty() {
-            reflog_from_remote(&info.common_dir, name)
+            reflog_from_remote(&info.common_dir, name, object)
         } else {
             let target = String::from_utf8_lossy(symref);
             prefixes.iter().any(|p| target.starts_with(p.as_str()))
@@ -268,8 +269,9 @@ fn verify_remote_refs(
 }
 
 /// True when `<common>/logs/<name>` doesn't exist, or its newest entry was written by git talking
-/// to the remote. Reads at most the last 64 KiB; a log that can't be read or parsed is false.
-fn reflog_from_remote(common_dir: &Path, name: &[u8]) -> bool {
+/// to the remote and sets the ref to `object`, what it holds now (R16c). Reads at most the last
+/// 64 KiB; a log that can't be read or parsed is false.
+fn reflog_from_remote(common_dir: &Path, name: &[u8], object: &[u8]) -> bool {
     let tail = match read_file_tail(
         &common_dir.join("logs").join(path_from_git(name)),
         64 * 1024,
@@ -287,10 +289,14 @@ fn reflog_from_remote(common_dir: &Path, name: &[u8]) -> bool {
     };
     let is_id = |f: &[u8]| matches!(f.len(), 40 | 64) && f.iter().all(u8::is_ascii_hexdigit);
     let mut fields = head.split(|b| *b == b' ');
-    let ids = fields.next().is_some_and(is_id) && fields.next().is_some_and(is_id);
-    ids && REMOTE_REF_UPDATES
-        .iter()
-        .any(|m| message.starts_with(m.as_bytes()))
+    let old_is_id = fields.next().is_some_and(is_id);
+    let new = fields.next();
+    old_is_id
+        && new.is_some_and(is_id)
+        && new == Some(object)
+        && REMOTE_REF_UPDATES
+            .iter()
+            .any(|m| message.starts_with(m.as_bytes()))
 }
 
 /// What is read about the repository before anything else runs.

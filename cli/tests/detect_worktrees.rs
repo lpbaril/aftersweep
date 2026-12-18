@@ -616,6 +616,40 @@ fn remote_ref_from_a_real_fetch_is_trusted() {
 }
 
 #[test]
+fn fetched_ref_changed_by_hand_is_not_trusted() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    add_commit(&fake, "a.txt", &wt);
+    // origin/main has a reflog from the push; its value is then rewritten without a log entry.
+    let head = fake.git_stdout(&wt, &["rev-parse", "HEAD"]);
+    let loose = repo.join(".git/refs/remotes/origin/main");
+    assert!(repo.join(".git/logs/refs/remotes/origin/main").exists());
+    fake.git(&repo, &["pack-refs", "--all"]);
+    let packed = repo.join(".git/packed-refs");
+    let text = fs::read_to_string(&packed).unwrap();
+    let rewritten: String = text
+        .lines()
+        .map(|l| {
+            if l.ends_with(" refs/remotes/origin/main") {
+                format!("{head} refs/remotes/origin/main\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    assert_ne!(text, rewritten);
+    fs::write(&packed, rewritten).unwrap();
+    assert!(!loose.exists());
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.has_problem("unverified_remote_ref"),
+        "{:?}",
+        item.problems
+    );
+}
+
+#[test]
 fn locally_changed_gitignore_needs_a_person() {
     let fake = FakeHome::new();
     let repo = fake.repo("proj");
