@@ -2,7 +2,9 @@
 //! `orphanItem`, `orphanProblem` and their helpers in `AgentLeftovers.swift`).
 
 use super::dirty::work_facts;
-use super::{WORKTREE_DIRS, git_failed, git_gate, path_from_git, read_small_file, run};
+use super::{
+    WORKTREE_DIRS, git_failed, git_gate, is_rebuildable_name, path_from_git, read_small_file, run,
+};
 use crate::git::{Git, nul_fields};
 use crate::location::Location;
 use crate::model::{AgentTag, InUse, Kind, Leftover, Problem, codes};
@@ -94,7 +96,9 @@ fn parse_worktree_list(out: &[u8]) -> Option<Vec<WorktreeEntry>> {
 
 /// Everything about the linked worktree at `path` that a person needs before it goes: its main
 /// checkout, branch, unpushed commits and uncommitted work. Always an item: whatever git can't say
-/// is `None` with a problem. `in_use` and `location` are filled in later by the scan.
+/// is `None` with a problem. `in_use` and `location` are filled in later by the scan. Re-checks
+/// git's version and re-reads the worktree list on every call: a scan goes through
+/// [`WorktreeFinder`], which reads each once.
 pub fn inspect_worktree(git: &Git, path: &Path) -> Leftover {
     let listed = git_gate(git).and_then(|()| list_worktrees(git, path));
     inspect_listed(git, path, listed)
@@ -114,6 +118,13 @@ fn inspect_listed(git: &Git, path: &Path, listed: Result<Vec<WorktreeEntry>, Pro
                     item.branch = me.branch.clone();
                     item.head = me.head.clone();
                     item.detached = me.detached;
+                    if me.locked {
+                        item.problems.push(Problem::new(
+                            codes::LOCKED_WORKTREE,
+                            "the worktree is locked (git worktree lock): someone marked it to be \
+                             kept; ask the user",
+                        ));
+                    }
                 }
                 None => item.problems.push(Problem::new(
                     codes::WORKTREE_UNVERIFIED,
@@ -253,18 +264,34 @@ impl WorktreeFinder {
             } else {
                 orphan_problem(path, git_works_inside.is_some(), repo, &self.repos)
             };
+            item.markers = markers(path, None);
+            measure(&mut item);
             match problem {
                 Some(problem) => item.problems.push(problem),
                 None => {
-                    // A verified orphan: no repository holds work in it.
+                    // R17: a verified orphan has no repository: no commits or stashes of its own,
+                    // nothing ignored, and every file in it is uncommitted work, except inside
+                    // folders of known build output or tool caches.
                     item.unpushed = Some(0);
-                    item.dirty = Some(Vec::new());
                     item.ignored_other = Some(Vec::new());
                     item.has_stash = Some(false);
+                    let files = paths::list_files(path, &|name| {
+                        is_rebuildable_name(name.as_encoded_bytes())
+                    });
+                    if files.unreadable.is_empty() {
+                        item.dirty = Some(files.files);
+                    } else if !item.has_problem(codes::UNREADABLE_ENTRIES) {
+                        item.problems.push(Problem::new(
+                            codes::UNREADABLE_ENTRIES,
+                            format!(
+                                "{} entries could not be read (first: {}); its files are unknown",
+                                files.unreadable.len(),
+                                paths::display(&path.join(&files.unreadable[0]))
+                            ),
+                        ));
+                    }
                 }
             }
-            item.markers = markers(path, None);
-            measure(&mut item);
             return Some(item);
         }
         None
@@ -323,15 +350,21 @@ fn orphan_problem(
             _ => return Some(unverified()),
         }
         // R18: the admin folder it names must be one of the containing repo's own entries.
+        // Every step that can't be taken refuses: `None` here would mean "verified".
         let named = lexical(&named);
-        let named_parent = lenient_resolve(named.parent()?);
+        let Some(named_parent) = named.parent() else {
+            return Some(unverified());
+        };
+        let named_parent = folded(&lenient_resolve(named_parent));
         let own = commons
             .iter()
-            .any(|c| lenient_resolve(&c.join("worktrees")) == named_parent);
+            .any(|c| folded(&lenient_resolve(&c.join("worktrees"))) == named_parent);
         if !own {
             return Some(unverified());
         }
-        let id = named.file_name()?;
+        let Some(id) = named.file_name() else {
+            return Some(unverified());
+        };
         if id.is_empty() || id.as_encoded_bytes().starts_with(b".") {
             return Some(unverified());
         }
@@ -343,7 +376,7 @@ fn orphan_problem(
         }
     }
 
-    let mine: HashSet<String> = [lexical(path), lenient_resolve(path)]
+    let mine: HashSet<String> = [lexical(path), lenient_resolve(path), physical(path)]
         .iter()
         .map(|p| folded(p))
         .collect();
@@ -410,6 +443,12 @@ fn entries_name(mine: &HashSet<String>, common: &Path) -> EntryMatch {
             return EntryMatch::Unreadable(entries);
         };
         let entry = id.path();
+        // Only folders are entries; a stray file there is nothing git reads.
+        match fs::metadata(&entry) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(_) => return EntryMatch::Unreadable(entry),
+        }
         let gitdir_file = entry.join("gitdir");
         match fs::symlink_metadata(&gitdir_file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -429,7 +468,9 @@ fn entries_name(mine: &HashSet<String>, common: &Path) -> EntryMatch {
         let folders = [
             git_file.parent().map(lexical),
             git_file.parent().map(lenient_resolve),
+            git_file.parent().map(physical),
             lenient_resolve(&git_file).parent().map(Path::to_path_buf),
+            physical(&git_file).parent().map(Path::to_path_buf),
         ];
         if folders.iter().flatten().any(|f| mine.contains(&folded(f))) {
             return EntryMatch::Match;
@@ -462,17 +503,35 @@ fn lenient_resolve(path: &Path) -> PathBuf {
     }
 }
 
-/// `path` with `.` and `..` resolved by text (Swift's `standardizedFileURL`).
+/// `path` with links resolved as the system does (`..` after a link goes up from the link's
+/// target): its longest existing leading part resolved, plus the rest resolved by text. Swift's
+/// `physical()` variant.
+fn physical(path: &Path) -> PathBuf {
+    let parts: Vec<Component> = path.components().collect();
+    for end in (1..=parts.len()).rev() {
+        let head: PathBuf = parts[..end].iter().collect();
+        if let Ok(resolved) = paths::resolve(&head) {
+            let rest: PathBuf = parts[end..].iter().collect();
+            return lexical(&resolved.join(rest));
+        }
+    }
+    lexical(path)
+}
+
+/// `path` with `.` and `..` resolved by text (Swift's `standardizedFileURL`). `..` at the root
+/// stays at the root, as the system reads it.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component);
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(component),
+            },
             other => out.push(other),
         }
     }

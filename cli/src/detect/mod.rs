@@ -126,3 +126,35 @@ pub(crate) fn read_small_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8
     }
     Ok(data)
 }
+
+/// The last `limit` bytes (or all) of a regular file, read like [`read_small_file`] (never through a
+/// link, never a FIFO or device): for logs that only grow, whose newest lines are at the end.
+pub(crate) fn read_file_tail(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(limit)))?;
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// True for a folder name that is known build output or a tool cache (design rule 3).
+pub(crate) fn is_rebuildable_name(name: &[u8]) -> bool {
+    REGENERABLE_NAMES.iter().any(|r| r.as_bytes() == name)
+        || TOOL_CACHE_IGNORES.iter().any(|(r, _)| r.as_bytes() == name)
+}

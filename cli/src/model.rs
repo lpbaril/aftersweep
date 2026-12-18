@@ -2,6 +2,7 @@
 //! a `None` always carries a [`Problem`] saying why. Unknown is never read as clean.
 
 use crate::location::Location;
+use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -71,6 +72,14 @@ pub mod codes {
     pub const WORKTREE_ENTRY_UNREADABLE: &str = "worktree_entry_unreadable";
     /// Something inside the item could not be read: its size and contents are incomplete.
     pub const UNREADABLE_ENTRIES: &str = "unreadable_entries";
+    /// The repository's `info/exclude`, or a local or worktree setting
+    /// (`status.showUntrackedFiles`, `core.excludesFile`), can hide new files from git.
+    pub const HIDDEN_BY_SETTINGS: &str = "hidden_by_settings";
+    /// A remote-tracking ref used to count unpushed commits was not last set by a fetch, pull,
+    /// push or clone (or its log is missing), so it may not match the remote.
+    pub const UNVERIFIED_REMOTE_REF: &str = "unverified_remote_ref";
+    /// The worktree is locked (`git worktree lock`): someone marked it as kept.
+    pub const LOCKED_WORKTREE: &str = "locked_worktree";
 }
 
 impl Problem {
@@ -91,13 +100,20 @@ pub enum InUse {
     Unknown { why: String },
 }
 
-/// One leftover. Paths in `dirty` and `ignored_other` are relative to `path`.
+/// One leftover. Paths in `dirty` and `ignored_other` are relative to `path`. Paths serialize as
+/// [`paths::lossless`] (`{"utf8": …}` or base64 of the native bytes), so no path makes JSON fail.
+///
+/// An orphaned worktree folder has no repository: its `unpushed` is `Some(0)` and `has_stash`
+/// `Some(false)` by construction, `ignored_other` is `Some([])` (nothing is ignored without a
+/// repository), and `dirty` lists every file in it, since nothing tracks any of them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Leftover {
+    #[serde(serialize_with = "lossless::path")]
     pub path: PathBuf,
     pub kind: Kind,
     /// The main checkout this belongs to; `None` for loose home folders, or when it could not be
     /// read (then with a problem).
+    #[serde(serialize_with = "lossless::opt_path")]
     pub project: Option<PathBuf>,
     /// Bytes on disk.
     pub size: Option<u64>,
@@ -109,11 +125,14 @@ pub struct Leftover {
     /// Commits that no remote-tracking ref holds.
     pub unpushed: Option<u32>,
     /// Every changed tracked file and every new file a `.gitignore` doesn't ignore (no limit).
+    #[serde(serialize_with = "lossless::opt_paths")]
     pub dirty: Option<Vec<PathBuf>>,
     /// Ignored files and folders that are not known build output or tool caches (a `.env`, say):
     /// kept like uncommitted work.
+    #[serde(serialize_with = "lossless::opt_paths")]
     pub ignored_other: Option<Vec<PathBuf>>,
-    /// Stashes that removing the item would lose.
+    /// Stashes that removing the item would lose (stashes belong to the repository, so a linked
+    /// worktree reports `Some(false)`: removing it loses none).
     pub has_stash: Option<bool>,
     pub in_use: InUse,
     pub markers: Vec<AgentTag>,
@@ -125,5 +144,28 @@ impl Leftover {
     /// True when `problems` has one with this code.
     pub fn has_problem(&self, code: &str) -> bool {
         self.problems.iter().any(|p| p.code == code)
+    }
+}
+
+/// Paths as [`paths::lossless`] for serde's `serialize_with`: never an error on non-UTF-8.
+mod lossless {
+    use super::paths;
+    use serde::{Serialize, Serializer};
+    use std::path::PathBuf;
+
+    // serde's `serialize_with` hands over the field's own type, so these can't take `&Path`.
+    #[allow(clippy::ptr_arg)]
+    pub fn path<S: Serializer>(p: &PathBuf, s: S) -> Result<S::Ok, S::Error> {
+        paths::lossless(p).serialize(s)
+    }
+
+    pub fn opt_path<S: Serializer>(p: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+        p.as_deref().map(paths::lossless).serialize(s)
+    }
+
+    pub fn opt_paths<S: Serializer>(p: &Option<Vec<PathBuf>>, s: S) -> Result<S::Ok, S::Error> {
+        p.as_ref()
+            .map(|v| v.iter().map(|p| paths::lossless(p)).collect::<Vec<_>>())
+            .serialize(s)
     }
 }

@@ -165,12 +165,82 @@ fn orphan_folder_in_worktrees_dir_is_found() {
     let orphan = repo.join(".codex-worktrees/old");
     fs::create_dir_all(&orphan).unwrap();
     fs::write(orphan.join("notes.txt"), "old\n").unwrap();
+    fs::create_dir_all(orphan.join("src/node_modules/pkg")).unwrap();
+    fs::write(orphan.join("src/node_modules/pkg/index.js"), "x\n").unwrap();
+    fs::write(orphan.join("src/main.rs"), "fn main() {}\n").unwrap();
     let found = finder(&[&repo]).classify(&orphan).expect("listed");
     assert_eq!(found.kind, Kind::OrphanWorktree);
     assert!(same_path(found.project.as_ref().unwrap(), &repo).unwrap());
     assert_eq!(found.markers, vec![AgentTag::Codex]);
     assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // R17: nothing tracks an orphan's files, so every one is uncommitted work; build output isn't.
+    assert_eq!(found.dirty, Some(paths(&["notes.txt", "src/main.rs"])));
+    assert_eq!(found.ignored_other, Some(vec![]));
+    assert_eq!(found.unpushed, Some(0));
+    assert_eq!(found.has_stash, Some(false));
     assert_unknown_has_problem(&found);
+}
+
+#[test]
+fn orphan_git_file_naming_the_root_is_not_verified() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let orphan = repo.join(".worktrees/x");
+    fs::create_dir_all(&orphan).unwrap();
+    // Exactly enough `..` to land on the root, and far more than enough: neither may verify.
+    let exact = orphan.components().count();
+    for ups in [exact, 64] {
+        let gitdir = format!("nonexist/{}", "../".repeat(ups));
+        fs::write(orphan.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+        let found = finder(&[&repo]).classify(&orphan).expect("listed");
+        assert_eq!(found.kind, Kind::OrphanWorktree);
+        assert!(
+            found.has_problem("worktree_unverified"),
+            "{ups}: {:?}",
+            found.problems
+        );
+        assert_eq!(found.dirty, None);
+    }
+}
+
+#[test]
+fn stray_file_in_worktree_records_is_not_unreadable() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    fs::create_dir_all(repo.join(".git/worktrees")).unwrap();
+    fs::write(repo.join(".git/worktrees/.DS_Store"), "x").unwrap();
+    let orphan = repo.join(".worktrees/old");
+    fs::create_dir_all(&orphan).unwrap();
+    let found = finder(&[&repo]).classify(&orphan).expect("listed");
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
+#[test]
+fn locked_worktree_needs_a_person() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fake.git(&repo, &["worktree", "lock", wt.to_str().unwrap()]);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.has_problem("locked_worktree"), "{:?}", item.problems);
+}
+
+#[test]
+fn non_utf8_paths_serialize() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    #[allow(unused_mut)]
+    let mut item = inspect_worktree(&git(), &wt);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        item.dirty = Some(vec![odd.clone()]);
+        item.project = Some(odd);
+    }
+    let json = serde_json::to_value(&item).expect("serializes");
+    assert!(json["path"].is_object(), "{json}");
 }
 
 #[test]
@@ -412,10 +482,20 @@ fn info_exclude_cannot_hide_new_files() {
     let wt = fake.worktree(&repo, "wt", Some("x"));
     fs::create_dir(wt.join("src")).unwrap();
     fs::write(wt.join("src/new.rs"), "fn main() {}\n").unwrap();
+    // Comments and blank lines (git's own template) hide nothing.
+    fs::write(repo.join(".git/info/exclude"), "# git ls-files\n\n#*.o\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+
     fs::write(repo.join(".git/info/exclude"), "src/new.rs\nsrc/\n").unwrap();
-    assert_eq!(dirty_files(&git(), &wt).unwrap(), paths(&["src/new.rs"]));
     let item = inspect_worktree(&git(), &wt);
     assert_eq!(item.dirty, Some(paths(&["src/new.rs"])));
+    assert!(
+        item.has_problem("hidden_by_settings"),
+        "{:?}",
+        item.problems
+    );
+    assert!(dirty_files(&git(), &wt).is_err());
 }
 
 #[test]
@@ -425,7 +505,84 @@ fn show_untracked_no_cannot_hide_new_files() {
     let wt = fake.worktree(&repo, "wt", Some("x"));
     fake.git(&repo, &["config", "status.showUntrackedFiles", "no"]);
     fs::write(wt.join("new.txt"), "work\n").unwrap();
-    assert_eq!(dirty_files(&git(), &wt).unwrap(), paths(&["new.txt"]));
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.dirty, Some(paths(&["new.txt"])));
+    assert!(
+        item.has_problem("hidden_by_settings"),
+        "{:?}",
+        item.problems
+    );
+}
+
+#[test]
+fn core_excludes_file_cannot_hide_new_files() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    let excludes = fake.root().join("excludes");
+    fs::write(&excludes, "new.txt\n").unwrap();
+    fake.git(
+        &repo,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    fs::write(wt.join("new.txt"), "work\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.dirty, Some(paths(&["new.txt"])));
+    assert!(
+        item.has_problem("hidden_by_settings"),
+        "{:?}",
+        item.problems
+    );
+}
+
+#[test]
+fn remote_ref_not_set_by_a_fetch_is_not_trusted() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    add_commit(&fake, "a.txt", &wt);
+    // A remote-tracking ref pointed at local work by hand: it would hide the commit.
+    fake.git(&wt, &["update-ref", "refs/remotes/origin/x", "HEAD"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.has_problem("unverified_remote_ref"),
+        "{:?}",
+        item.problems
+    );
+
+    // Refs of a remote with no URL hold nothing back.
+    let other = fake.worktree(&repo, "other", Some("y"));
+    add_commit(&fake, "b.txt", &other);
+    fake.git(&other, &["update-ref", "refs/remotes/stray/y", "HEAD"]);
+    let item = inspect_worktree(&git(), &other);
+    assert_eq!(item.unpushed, Some(1));
+}
+
+#[test]
+fn remote_ref_from_a_real_fetch_is_trusted() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let origin = fake.root().join("proj-origin.git");
+    // Someone else pushes a branch; a real fetch brings it in.
+    let other = fake.root().join("other");
+    fake.git(
+        &fake.root(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    fake.git(&other, &["checkout", "-q", "-b", "shared"]);
+    add_commit(&fake, "c.txt", &other);
+    fake.git(&other, &["push", "-q", "origin", "shared"]);
+    fake.git(&repo, &["fetch", "-q", "origin"]);
+
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+    assert_eq!(item.unpushed, Some(0));
 }
 
 #[test]
@@ -582,7 +739,9 @@ fn unusual_repo_states_are_never_clean() {
     let item = inspect_worktree(&git(), &wt);
     assert_eq!(item.unpushed, Some(1), "{item:#?}");
     assert_eq!(item.dirty, Some(paths(&["new.txt"])));
-    assert!(item.problems.is_empty(), "{:?}", item.problems);
+    // R16: clone writes `origin/main` to packed-refs with no reflog, so it can't be verified.
+    let codes: Vec<&str> = item.problems.iter().map(|p| p.code.as_str()).collect();
+    assert_eq!(codes, ["unverified_remote_ref"], "{:?}", item.problems);
 
     // Sparse checkout: files outside the cone are skip-worktree entries, which hide changes.
     let repo = fake.repo("sparse");

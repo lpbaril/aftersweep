@@ -330,6 +330,66 @@ pub fn dir_size(path: &Path) -> SizeResult {
     result
 }
 
+/// What [`list_files`] found, relative to the folder it was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileList {
+    /// Every file, plus every link, reparse point and entry on another volume (listed as itself,
+    /// never followed or entered).
+    pub files: Vec<PathBuf>,
+    /// What could not be read; its contents are not in `files`.
+    pub unreadable: Vec<PathBuf>,
+}
+
+/// Every file under the folder `path`, walked by [`dir_size`]'s rules: links and reparse points
+/// are never followed, and folders on another volume are not entered (both are listed as entries
+/// themselves). Folders for which `skip_folder` says true (given the folder's name) are neither
+/// entered nor listed. Empty folders list nothing.
+pub fn list_files(path: &Path, skip_folder: &dyn Fn(&std::ffi::OsStr) -> bool) -> FileList {
+    let mut result = FileList::default();
+    let volume = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !link_or_reparse(&meta) => sys::volume(path, &meta),
+        _ => Err(io::Error::other("not a folder")),
+    };
+    let Ok(volume) = volume else {
+        result.unreadable.push(PathBuf::new());
+        return result;
+    };
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let Ok(entries) = fs::read_dir(path.join(&rel)) else {
+            result.unreadable.push(rel);
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                result.unreadable.push(rel.clone());
+                break;
+            };
+            let child = rel.join(entry.file_name());
+            let Ok(meta) = entry.metadata() else {
+                result.unreadable.push(child);
+                continue;
+            };
+            if link_or_reparse(&meta) {
+                result.files.push(child);
+            } else if meta.is_dir() {
+                if skip_folder(&entry.file_name()) {
+                    continue;
+                }
+                match sys::volume(&entry.path(), &meta) {
+                    Ok(v) if v == volume => pending.push(child),
+                    Ok(_) => result.files.push(child),
+                    Err(_) => result.unreadable.push(child),
+                }
+            } else {
+                result.files.push(child);
+            }
+        }
+    }
+    result.files.sort();
+    result
+}
+
 fn note_modified(result: &mut SizeResult, meta: &fs::Metadata) {
     if let Ok(modified) = meta.modified() {
         result.newest = result.newest.max(Some(modified));

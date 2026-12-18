@@ -5,8 +5,8 @@
 //! Any git failure becomes a problem and leaves the fact `None`: never read as "clean".
 
 use super::{
-    REGENERABLE_NAMES, TOOL_CACHE_IGNORES, git_failed, git_gate, is_gitignore_path, normalise_crlf,
-    path_from_git, read_small_file, run,
+    TOOL_CACHE_IGNORES, git_failed, git_gate, is_gitignore_path, is_rebuildable_name,
+    normalise_crlf, path_from_git, read_file_tail, read_small_file, run,
 };
 use crate::git::{Git, GitOutput, nul_fields};
 use crate::model::{Problem, codes};
@@ -24,14 +24,16 @@ pub struct WorkFacts {
     pub dirty: Option<Vec<PathBuf>>,
     /// Relative to the checkout.
     pub ignored_other: Option<Vec<PathBuf>>,
-    /// Only asked when `stash` is passed to [`work_facts`]; `None` otherwise.
+    /// Only asked when `stash` is passed to [`work_facts`]. `None` without a problem only when it
+    /// was not asked; when asked and unknown, `problems` says why.
     pub has_stash: Option<bool>,
     pub problems: Vec<Problem>,
 }
 
 /// Every changed tracked file and every new file a `.gitignore` doesn't ignore, relative to `dir`.
 /// An error whenever git could not answer completely (see [`work_facts`], whose first problem this
-/// returns; use that to see them all).
+/// returns; use that to see them all). Re-checks git's version on every call: a scan goes through
+/// [`WorktreeFinder`](super::worktrees::WorktreeFinder), which asks once.
 pub fn dirty_files(git: &Git, dir: &Path) -> Result<Vec<PathBuf>, Problem> {
     let facts = work_facts(git, dir, false, false);
     match (facts.problems.into_iter().next(), facts.dirty) {
@@ -45,10 +47,13 @@ pub fn dirty_files(git: &Git, dir: &Path) -> Result<Vec<PathBuf>, Problem> {
 /// from every branch, else from `HEAD`), uncommitted files, ignored files that are not build
 /// output, and (when `stash`) whether there are stashes.
 ///
-/// Steps, as in Swift: `rev-list`; the `.gitignore` check over unpushed commits; the config check
-/// (`config_block`), which when it refuses stops everything that could start a program
-/// (`status`, stash listing); then the uncommitted-file checks. A git run that times out stops the
-/// rest, so a git that blocks costs one timeout per item, not one per command.
+/// Steps: the repository's own config and git folders are read (`repo_info`; nothing runs
+/// without them); settings that can hide new files are reported; `rev-list` and the `.gitignore`
+/// check over unpushed commits, against trusted remote-tracking refs only; then, unless the config
+/// check refuses (which stops everything that could start a program: `status`, stash listing),
+/// the uncommitted-file checks. A git run that times out stops the rest, so a git that blocks
+/// costs one timeout per item, not one per command. Re-checks git's version on every call: a scan
+/// goes through [`WorktreeFinder`](super::worktrees::WorktreeFinder), which asks once.
 pub fn work_facts(git: &Git, dir: &Path, all_branches: bool, stash: bool) -> WorkFacts {
     let mut f = WorkFacts::default();
     if let Err(problem) = git_gate(git) {
@@ -85,69 +90,24 @@ fn facts(
     stash: bool,
     f: &mut WorkFacts,
 ) -> Result<(), TimedOut> {
-    let which = if all_branches { "--all" } else { "HEAD" };
-    let rev = checked(
-        git,
-        dir,
-        &["rev-list", "--count", which, "--not", "--remotes"],
-        "rev-list",
-        f,
-    )?;
-    match std::str::from_utf8(&rev.out)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    {
-        Some(n) if rev.ok() => f.unpushed = Some(n),
-        _ => f.problems.push(git_failed("rev-list", &rev)),
-    }
-
-    // S18/S19: committed ignore rules are trusted only once a remote-tracking ref holds them. Any
-    // commit reachable from HEAD but from no `refs/remotes/*` that touches a .gitignore counts;
-    // without a remote every commit counts (fails closed). Merges are diffed against every parent
-    // and root commits are diffed too. Only names are listed: no content diff, no textconv.
-    let log = checked(
-        git,
-        dir,
-        &[
-            "log",
-            "--diff-merges=separate",
-            "--root",
-            "--format=",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "HEAD",
-            "--not",
-            "--remotes",
-        ],
-        "log",
-        f,
-    )?;
-    if !log.ok() {
-        f.problems.push(git_failed("log", &log));
-    } else if log
-        .out
-        .split(|b| *b == 0 || *b == b'\n')
-        .any(is_gitignore_path)
-    {
-        f.problems.push(Problem::new(
-            codes::GITIGNORE_UNPUSHED,
-            "this branch changed .gitignore in commits no remote holds; ask the user",
-        ));
-    }
-
-    // `status` (filters) and the stash listing could run the repository's commands: neither runs
-    // when the config check refuses.
-    let dirs = match config_block(git, dir) {
-        Ok(dirs) => dirs,
+    // Reading config and the git folders' names executes nothing; everything after needs them.
+    let info = match repo_info(git, dir) {
+        Ok(info) => info,
         Err(problem) => {
             f.problems.push(problem);
             return Ok(());
         }
     };
-    operations_in_progress(&dirs.git_dir, f);
+    f.problems.extend(info.hidden.iter().cloned());
+    unpushed(git, dir, &info, all_branches, f)?;
+
+    // `status` (filters) and the stash listing could run the repository's commands: neither runs
+    // when the config check refuses.
+    if let Some(problem) = &info.block {
+        f.problems.push(problem.clone());
+        return Ok(());
+    }
+    operations_in_progress(&info.git_dir, f);
     uncommitted(git, dir, f)?;
     if stash {
         // Lists the ref only: no reflog walk, so nothing is diffed or verified.
@@ -167,37 +127,202 @@ fn facts(
     Ok(())
 }
 
-/// What the config check learnt on the way: the checkout's own git folder.
-struct GitDirs {
+/// Commits no trusted remote-tracking ref holds, and whether any of them touches a `.gitignore`.
+///
+/// R16: only the remote-tracking refs of remotes configured with a URL count
+/// (`--not --remotes=<name>` for each); with none, every commit counts (fails closed). A remote
+/// whose name has glob characters is left out, so its refs hold nothing back. Each ref used must
+/// have been last set by git talking to the remote (see [`verify_remote_refs`]).
+fn unpushed(
+    git: &Git,
+    dir: &Path,
+    info: &RepoInfo,
+    all_branches: bool,
+    f: &mut WorkFacts,
+) -> Result<(), TimedOut> {
+    let remotes: Vec<&String> = info
+        .remotes
+        .iter()
+        .filter(|name| !name.contains(['*', '?', '[', '\\']))
+        .collect();
+    let excluded: Vec<String> = remotes.iter().map(|r| format!("--remotes={r}")).collect();
+    let not: Vec<&str> = if excluded.is_empty() {
+        Vec::new()
+    } else {
+        std::iter::once("--not")
+            .chain(excluded.iter().map(String::as_str))
+            .collect()
+    };
+
+    let which = if all_branches { "--all" } else { "HEAD" };
+    let mut args = vec!["rev-list", "--count", which];
+    args.extend(&not);
+    let rev = checked(git, dir, &args, "rev-list", f)?;
+    match std::str::from_utf8(&rev.out)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        Some(n) if rev.ok() => f.unpushed = Some(n),
+        _ => f.problems.push(git_failed("rev-list", &rev)),
+    }
+
+    // S18/S19: committed ignore rules are trusted only once a trusted remote-tracking ref holds
+    // them. Any commit reachable from HEAD but from none of those refs that touches a .gitignore
+    // counts. Merges are diffed against every parent and root commits are diffed too. Only names
+    // are listed: no content diff, no textconv, no signature check.
+    let mut args = vec![
+        "log",
+        "--no-show-signature",
+        "--diff-merges=separate",
+        "--root",
+        "--format=",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "HEAD",
+    ];
+    args.extend(&not);
+    let log = checked(git, dir, &args, "log", f)?;
+    if !log.ok() {
+        f.problems.push(git_failed("log", &log));
+    } else if log
+        .out
+        .split(|b| *b == 0 || *b == b'\n')
+        .any(is_gitignore_path)
+    {
+        f.problems.push(Problem::new(
+            codes::GITIGNORE_UNPUSHED,
+            "this branch changed .gitignore in commits no remote holds; ask the user",
+        ));
+    }
+
+    if !remotes.is_empty() {
+        verify_remote_refs(git, dir, info, &remotes, f)?;
+    }
+    Ok(())
+}
+
+/// The newest reflog messages that show git itself set a remote-tracking ref from the remote.
+const REMOTE_REF_UPDATES: [&str; 5] = ["fetch", "pull", "push", "clone", "update by push"];
+
+/// R16: every ref under `refs/remotes/<name>/` of the `remotes` used must have a reflog (in the
+/// common git folder, read directly: no git command, no `rev-parse`) whose newest entry was written
+/// by a fetch, pull, push or clone and sets the ref to what it holds now. A symbolic ref must point
+/// inside those same refs. Anything else (a ref made with `update-ref`, a missing or unreadable
+/// log, a reftable repository) is an `unverified_remote_ref` problem. Known limit: a reflog message
+/// can be forged by hand (`update-ref -m fetch`).
+fn verify_remote_refs(
+    git: &Git,
+    dir: &Path,
+    info: &RepoInfo,
+    remotes: &[&String],
+    f: &mut WorkFacts,
+) -> Result<(), TimedOut> {
+    let patterns: Vec<String> = remotes
+        .iter()
+        .map(|r| format!("refs/remotes/{r}"))
+        .collect();
+    let prefixes: Vec<String> = patterns.iter().map(|p| format!("{p}/")).collect();
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(symref)",
+    ];
+    args.extend(patterns.iter().map(String::as_str));
+    let refs = checked(git, dir, &args, "for-each-ref", f)?;
+    if !refs.ok() {
+        f.problems.push(git_failed("for-each-ref", &refs));
+        return Ok(());
+    }
+    for line in refs.out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let fields: Vec<&[u8]> = line.split(|b| *b == 0).collect();
+        let [name, object, symref] = fields[..] else {
+            f.problems.push(Problem::new(
+                codes::GIT_FAILED,
+                "for-each-ref printed something that was not understood",
+            ));
+            return Ok(());
+        };
+        let name_text = String::from_utf8_lossy(name);
+        let trusted = if symref.is_empty() {
+            reflog_from_remote(&info.common_dir, name, object)
+        } else {
+            let target = String::from_utf8_lossy(symref);
+            prefixes.iter().any(|p| target.starts_with(p.as_str()))
+        };
+        if !trusted {
+            f.problems.push(Problem::new(
+                codes::UNVERIFIED_REMOTE_REF,
+                format!(
+                    "{name_text} was not last set by a fetch, pull, push or clone, so it may not \
+                     match the remote; unpushed commits may be missed; ask the user"
+                ),
+            ));
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// True when the newest entry of `<common>/logs/<name>` was written by git talking to the remote
+/// and sets the ref to `object`. Reads at most the last 64 KiB.
+fn reflog_from_remote(common_dir: &Path, name: &[u8], object: &[u8]) -> bool {
+    let Ok(tail) = read_file_tail(
+        &common_dir.join("logs").join(path_from_git(name)),
+        64 * 1024,
+    ) else {
+        return false;
+    };
+    let Some(last) = tail.split(|b| *b == b'\n').rev().find(|l| !l.is_empty()) else {
+        return false;
+    };
+    // `<old> <new> <who> <when> <zone>\t<message>`
+    let Some(tab) = last.iter().position(|b| *b == b'\t') else {
+        return false;
+    };
+    let (head, message) = (&last[..tab], &last[tab + 1..]);
+    let new = head.split(|b| *b == b' ').nth(1);
+    new == Some(object)
+        && REMOTE_REF_UPDATES
+            .iter()
+            .any(|m| message.starts_with(m.as_bytes()))
+}
+
+/// What is read about the repository before anything else runs.
+struct RepoInfo {
+    /// The checkout's own git folder.
     git_dir: PathBuf,
+    /// The repository's shared git folder (the same as `git_dir` in a main checkout).
+    common_dir: PathBuf,
+    /// Remotes configured (locally or for this worktree) with a non-empty `url`.
+    remotes: Vec<String>,
+    /// Why `status` and the stash listing must not run here, if they must not.
+    block: Option<Problem>,
+    /// Settings that can hide new files from git (design rule 2).
+    hidden: Option<Problem>,
 }
 
 /// Config keys that include other files: `include.path` and `includeIf.<condition>.path` (git
 /// lowercases section names before matching).
 const INCLUDE_KEYS: &str = "^(include|includeif)\\.";
 
-/// Refuses (with the problem to report) when `status` must not run here: the config includes other
-/// files, defines filter or textconv commands, names other programs git may start, or can't be
-/// read; or a git folder has `info/attributes`. Reading config executes nothing. Any include at all
-/// is refused, since its target can change between this check and `status`, and
+/// Reads the repository's own config files (never with includes resolved) and its git folders.
+/// An error when they can't be read. `block` is set when `status` must not run here: the config
+/// includes other files, defines filter or textconv commands, names other programs git may start,
+/// or a git folder has `info/attributes`. Reading config executes nothing. Any include at all is
+/// refused, since its target can change between this check and `status`, and
 /// `includeIf "onbranch:"` can make the shared `.git/config` mean something different in each
-/// worktree. So only the files themselves are listed, never with includes resolved. Nothing is
-/// cached.
-fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
+/// worktree. So only the files themselves are listed. Nothing is cached.
+fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
     let unreadable = |out: &GitOutput| {
         let why = git_failed("reading the repository config", out).text;
         Problem::new(codes::CONFIG_UNREADABLE, format!("{why}; not inspected"))
     };
-    let includes = || {
-        Problem::new(
-            codes::CONFIG_INCLUDES,
-            "repository config uses includes; not inspected",
-        )
-    };
-    // Includes first, listed by git itself without opening any: any include at all is refused
-    // before anything resolves one. Exit 1 means no such key. An include git would block on (a
-    // FIFO, say) blocks every git command that reads config; the runner's timeout turns that into
-    // a failure here.
+    let mut block = None;
+    // Includes first, listed by git itself without opening any. Exit 1 means no such key. An
+    // include git would block on (a FIFO, say) blocks every git command that reads config; the
+    // runner's timeout turns that into a failure here.
     let local = run(
         git,
         dir,
@@ -212,7 +337,7 @@ fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
     );
     match local.status {
         _ if local.timed_out => return Err(unreadable(&local)),
-        Some(0) => return Err(includes()),
+        Some(0) => block = Some(includes_problem()),
         Some(1) => {}
         _ => return Err(unreadable(&local)),
     }
@@ -230,11 +355,11 @@ fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
             INCLUDE_KEYS,
         ],
     );
-    if worktree.ok() {
-        return Err(includes());
-    }
     if worktree.status.is_none() {
         return Err(unreadable(&worktree));
+    }
+    if worktree.ok() {
+        block.get_or_insert_with(includes_problem);
     }
     let local = run(
         git,
@@ -244,7 +369,6 @@ fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
     if !local.ok() {
         return Err(unreadable(&local));
     }
-    config_programs(&local.out)?;
     let worktree = run(
         git,
         dir,
@@ -253,9 +377,16 @@ fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
     if worktree.status.is_none() {
         return Err(unreadable(&worktree));
     }
+    let mut entries = config_entries(&local.out);
     if worktree.ok() {
-        config_programs(&worktree.out)?;
+        entries.extend(config_entries(&worktree.out));
     }
+    if block.is_none() {
+        block = config_programs(&entries).err();
+    }
+    let remotes = configured_remotes(&entries);
+    let mut hidden = hiding_settings(&entries);
+
     // `--attr-source` keeps `.gitattributes` out, but git always reads `info/attributes` in the
     // git folders.
     let out = run(
@@ -283,25 +414,133 @@ fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
             // An empty regular file selects nothing.
             Ok(meta) if meta.file_type().is_file() && meta.len() == 0 => {}
             Ok(_) => {
-                return Err(Problem::new(
-                    codes::INFO_ATTRIBUTES,
-                    "repository has info/attributes; not inspected",
-                ));
+                block.get_or_insert_with(|| {
+                    Problem::new(
+                        codes::INFO_ATTRIBUTES,
+                        "repository has info/attributes; not inspected",
+                    )
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(Problem::new(
-                    codes::CONFIG_UNREADABLE,
-                    format!(
-                        "{} could not be read: {e}; not inspected",
-                        paths::display(&file)
-                    ),
-                ));
+                block.get_or_insert_with(|| {
+                    Problem::new(
+                        codes::CONFIG_UNREADABLE,
+                        format!(
+                            "{} could not be read: {e}; not inspected",
+                            paths::display(&file)
+                        ),
+                    )
+                });
             }
         }
+        if hidden.is_none() {
+            hidden = info_exclude(&d.join("info").join("exclude"));
+        }
     }
-    Ok(GitDirs {
-        git_dir: dirs[0].clone(),
+    let mut dirs = dirs.into_iter();
+    let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
+        return Err(unreadable(&out));
+    };
+    Ok(RepoInfo {
+        git_dir,
+        common_dir,
+        remotes,
+        block,
+        hidden,
+    })
+}
+
+fn includes_problem() -> Problem {
+    Problem::new(
+        codes::CONFIG_INCLUDES,
+        "repository config uses includes; not inspected",
+    )
+}
+
+/// One config entry: the key (section and variable lowercased by git, subsection as written) and
+/// its value (`None` for a bare boolean key).
+struct ConfigEntry {
+    key: String,
+    value: Option<String>,
+}
+
+/// Splits `config --list -z` output (`key\nvalue\0`, or `key\0` for a bare key).
+fn config_entries(out: &[u8]) -> Vec<ConfigEntry> {
+    nul_fields(out)
+        .iter()
+        .filter(|e| !e.is_empty())
+        .map(|entry| {
+            let mut parts = entry.splitn(2, |b| *b == b'\n');
+            let key = String::from_utf8_lossy(parts.next().unwrap_or(entry)).into_owned();
+            let value = parts
+                .next()
+                .map(|v| String::from_utf8_lossy(v).into_owned());
+            ConfigEntry { key, value }
+        })
+        .collect()
+}
+
+/// Names of remotes with a non-empty `remote.<name>.url`.
+fn configured_remotes(entries: &[ConfigEntry]) -> Vec<String> {
+    let mut names = Vec::new();
+    for e in entries {
+        let lower = e.key.to_ascii_lowercase();
+        if !(lower.starts_with("remote.") && lower.ends_with(".url")) || lower.len() <= 11 {
+            continue;
+        }
+        if e.value.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        let name = e.key[7..e.key.len() - 4].to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Design rule 2: local or worktree settings that change which new files git shows.
+fn hiding_settings(entries: &[ConfigEntry]) -> Option<Problem> {
+    let key = entries
+        .iter()
+        .map(|e| e.key.to_ascii_lowercase())
+        .find(|k| k == "status.showuntrackedfiles" || k == "core.excludesfile")?;
+    let setting = match key.as_str() {
+        "status.showuntrackedfiles" => "status.showUntrackedFiles",
+        _ => "core.excludesFile",
+    };
+    Some(Problem::new(
+        codes::HIDDEN_BY_SETTINGS,
+        format!("the repository sets {setting}, which can hide new files; ask the user"),
+    ))
+}
+
+/// Design rule 2: an `info/exclude` with any rule (a line that is not blank or a comment) can hide
+/// new files. One that can't be read counts as having rules.
+fn info_exclude(file: &Path) -> Option<Problem> {
+    let text = match read_small_file(file, 1 << 20) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(Problem::new(
+                codes::HIDDEN_BY_SETTINGS,
+                format!(
+                    "{} could not be read ({e}), so it may hide new files; ask the user",
+                    paths::display(file)
+                ),
+            ));
+        }
+    };
+    let has_rule = text.split(|b| *b == b'\n').any(|line| {
+        let line = line.trim_ascii();
+        !line.is_empty() && !line.starts_with(b"#")
+    });
+    has_rule.then(|| {
+        Problem::new(
+            codes::HIDDEN_BY_SETTINGS,
+            "the repository's info/exclude ignores files, which can hide new files; ask the user",
+        )
     })
 }
 
@@ -309,10 +548,9 @@ fn config_block(git: &Git, dir: &Path) -> Result<GitDirs, Problem> {
 /// another program git may start: gpg (signature checks), pagers, ssh, askpass, credential
 /// helpers, editors and upload-pack hooks. `core.hooksPath` and `core.fsmonitor` are left alone:
 /// every run overrides them, so husky and scalar repos still pass.
-fn config_programs(entries: &[u8]) -> Result<(), Problem> {
-    for entry in nul_fields(entries) {
-        let key = entry.split(|b| *b == b'\n').next().unwrap_or(entry);
-        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+fn config_programs(entries: &[ConfigEntry]) -> Result<(), Problem> {
+    for entry in entries {
+        let key = entry.key.to_ascii_lowercase();
         let filter = key.starts_with("filter.")
             || (key.starts_with("diff.")
                 && (key.ends_with(".textconv") || key.ends_with(".command")));
@@ -612,12 +850,7 @@ fn is_rebuildable(entry: &[u8]) -> bool {
     } else {
         &parts[..parts.len().saturating_sub(1)]
     };
-    folders.iter().any(|name| {
-        REGENERABLE_NAMES.iter().any(|r| r.as_bytes() == *name)
-            || TOOL_CACHE_IGNORES
-                .iter()
-                .any(|(r, _)| r.as_bytes() == *name)
-    })
+    folders.iter().any(|name| is_rebuildable_name(name))
 }
 
 /// For a folder git lists as wholly ignored: true when it holds anything but folders named like
