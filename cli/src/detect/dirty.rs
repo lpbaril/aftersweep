@@ -225,16 +225,27 @@ fn verify_remote_refs(
     remotes: &[&String],
     f: &mut WorkFacts,
 ) -> Result<(), TimedOut> {
-    let reftable = match info.ref_storage.as_deref() {
-        None | Some("files") => false,
-        Some("reftable") => true,
-        Some(other) => {
+    // R16e: git reads extensions only from the shared config; one set for this worktree alone
+    // could make the scan read the refs as git doesn't.
+    if let Some(key) = &info.worktree_extension {
+        f.problems.push(Problem::new(
+            codes::UNVERIFIED_REMOTE_REF,
+            format!(
+                "this worktree's own config sets {key}, so its remote-tracking refs can't be \
+                 checked; unpushed commits may be missed; ask the user"
+            ),
+        ));
+        return Ok(());
+    }
+    let reftable = match &info.ref_storage {
+        Ok(reftable) => *reftable,
+        Err(why) => {
             f.problems.push(Problem::new(
                 codes::UNVERIFIED_REMOTE_REF,
                 format!(
-                    "the repository keeps its refs in a format not known here \
-                     (extensions.refStorage = {other}), so its remote-tracking refs can't be \
-                     checked; unpushed commits may be missed; ask the user"
+                    "how the repository stores its refs is not known ({why}), so its \
+                     remote-tracking refs can't be checked; unpushed commits may be missed; ask \
+                     the user"
                 ),
             ));
             return Ok(());
@@ -377,8 +388,11 @@ struct RepoInfo {
     common_dir: PathBuf,
     /// Remotes configured (locally or for this worktree) with a non-empty `url`.
     remotes: Vec<String>,
-    /// `extensions.refStorage`, lowercased: `None` for the default files store.
-    ref_storage: Option<String>,
+    /// Whether refs are kept in a reftable (`Ok(true)`) or as files (`Ok(false)`); why that is
+    /// not known otherwise. See [`ref_storage`].
+    ref_storage: Result<bool, String>,
+    /// An `extensions.*` key set in this worktree's own config (`config.worktree`), if any.
+    worktree_extension: Option<String>,
     /// Why `status` and the stash listing must not run here, if they must not.
     block: Option<Problem>,
     /// Settings that can hide new files from git (design rule 2).
@@ -460,17 +474,37 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
         return Err(unreadable(&worktree));
     }
     let mut entries = config_entries(&local.out);
+    let common_storage = entries
+        .iter()
+        .rfind(|e| e.key.eq_ignore_ascii_case("extensions.refstorage"))
+        .map(|e| e.value.as_deref().unwrap_or("").to_ascii_lowercase());
+    // Without `extensions.worktreeConfig`, `--worktree` reads the shared config itself (or fails
+    // with several worktrees); with it (any value not plainly false counts), it reads
+    // `config.worktree`, whose `extensions.*` git ignores.
+    let worktree_config = entries
+        .iter()
+        .rfind(|e| e.key.eq_ignore_ascii_case("extensions.worktreeconfig"))
+        .is_some_and(|e| {
+            !matches!(
+                e.value.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                Some("false" | "no" | "off" | "0" | "")
+            )
+        });
+    let mut worktree_extension = None;
     if worktree.ok() {
-        entries.extend(config_entries(&worktree.out));
+        let own = config_entries(&worktree.out);
+        if worktree_config {
+            worktree_extension = own
+                .iter()
+                .find(|e| e.key.to_ascii_lowercase().starts_with("extensions."))
+                .map(|e| e.key.clone());
+        }
+        entries.extend(own);
     }
     if block.is_none() {
         block = config_programs(&entries).err();
     }
     let remotes = configured_remotes(&entries);
-    let ref_storage = entries
-        .iter()
-        .rfind(|e| e.key.eq_ignore_ascii_case("extensions.refstorage"))
-        .map(|e| e.value.as_deref().unwrap_or("").to_ascii_lowercase());
     let mut hidden = hiding_settings(&entries);
 
     // `--attr-source` keeps `.gitattributes` out, but git always reads `info/attributes` in the
@@ -528,14 +562,62 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
     let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
         return Err(unreadable(&out));
     };
+    let ref_storage = ref_storage(git, dir, &common_dir, common_storage.as_deref());
     Ok(RepoInfo {
         git_dir,
         common_dir,
         remotes,
         ref_storage,
+        worktree_extension,
         block,
         hidden,
     })
+}
+
+/// R16e: whether refs are kept in a reftable, from git and the disk, never from config git
+/// doesn't read. Reftable when `rev-parse --show-ref-format` says so or `<common>/reftable`
+/// exists; files only when git says `files`, or, on a git too old to say (before 2.45, which
+/// can't read reftables either), when there is no reftable folder and the shared config names
+/// files or nothing. Anything else is unknown.
+fn ref_storage(
+    git: &Git,
+    dir: &Path,
+    common_dir: &Path,
+    common_storage: Option<&str>,
+) -> Result<bool, String> {
+    let folder = common_dir.join("reftable");
+    let has_folder = match std::fs::symlink_metadata(&folder) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "{} could not be checked: {e}",
+                paths::display(&folder)
+            ));
+        }
+    };
+    if has_folder {
+        return Ok(true);
+    }
+    let out = run(git, dir, &["rev-parse", "--show-ref-format"]);
+    if out.timed_out {
+        return Err(git_failed("rev-parse --show-ref-format", &out).text);
+    }
+    // A git too old for the option echoes it back, as rev-parse does with flags it doesn't know.
+    if out.ok() && out.out.trim_ascii() != b"--show-ref-format" {
+        return match out.out.trim_ascii() {
+            b"reftable" => Ok(true),
+            b"files" => Ok(false),
+            other => Err(format!(
+                "git names the format {}",
+                String::from_utf8_lossy(other)
+            )),
+        };
+    }
+    match common_storage {
+        None | Some("files") => Ok(false),
+        Some(other) => Err(format!("extensions.refStorage = {other}")),
+    }
 }
 
 fn includes_problem() -> Problem {

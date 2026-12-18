@@ -705,6 +705,62 @@ fn reftable_remote_ref_from_a_real_fetch_is_trusted() {
 }
 
 #[test]
+fn worktree_config_cannot_change_how_refs_are_read() {
+    let fake = FakeHome::new();
+    let Some(repo) = reftable_repo_with_remote(&fake, "proj") else {
+        return;
+    };
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    add_commit(&fake, "a.txt", &wt);
+    fake.git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    fake.git(
+        &wt,
+        &["config", "--worktree", "extensions.refStorage", "files"],
+    );
+    // extensions.worktreeConfig alone, with nothing set per worktree, is fine.
+    let clean = fake.worktree(&repo, "clean", Some("y"));
+    let item = inspect_worktree(&git(), &clean);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+
+    fake.git(&wt, &["update-ref", "refs/remotes/origin/x", "HEAD"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.unpushed, Some(0));
+    let problem = item
+        .problems
+        .iter()
+        .find(|p| p.code == "unverified_remote_ref")
+        .unwrap_or_else(|| panic!("{:?}", item.problems));
+    assert!(
+        problem.text.contains("extensions.refstorage"),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn reftable_remote_ref_made_without_a_reflog_is_accepted() {
+    let fake = FakeHome::new();
+    let Some(repo) = reftable_repo_with_remote(&fake, "proj") else {
+        return;
+    };
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    add_commit(&fake, "a.txt", &wt);
+    // The known residual (R16b): a ref with no reflog entry is accepted.
+    fake.git(
+        &wt,
+        &[
+            "-c",
+            "core.logAllRefUpdates=false",
+            "update-ref",
+            "refs/remotes/origin/x",
+            "HEAD",
+        ],
+    );
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+    assert_eq!(item.unpushed, Some(0));
+}
+
+#[test]
 fn unknown_ref_storage_is_not_trusted() {
     let fake = FakeHome::new();
     let repo = repo_with_remote(&fake, "proj");

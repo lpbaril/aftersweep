@@ -288,8 +288,11 @@ pub struct FileList {
 
 /// [`dir_size`], and in the same walk every file under the folder `path`, by the same rules: links
 /// and reparse points are never followed, and folders on another volume are not entered (both are
-/// listed as entries themselves). Folders for which `skip_folder` says true (given the folder's
-/// name) are counted in the size but nothing in them is listed. Empty folders list nothing.
+/// listed as entries themselves). A folder on the same volume for which `skip_folder` says true
+/// (given the folder's name) is walked and counted in the size, but nothing in it is listed; one
+/// on another volume is listed as an entry like any other, and one whose volume can't be read is
+/// in `unreadable`, whatever its name. Empty folders list nothing. When `path` is a link, a
+/// reparse point or not a folder, `unreadable` holds the empty path: there is no listing.
 pub fn dir_size_and_files(
     path: &Path,
     skip_folder: &dyn Fn(&std::ffi::OsStr) -> bool,
@@ -332,10 +335,13 @@ fn walk(
     note_modified(&mut result, &root);
     if link_or_reparse(&root) {
         result.skipped.push(path.to_path_buf());
+        // Not a folder that can be listed: its files are unknown, never "none".
+        list_unreadable(&mut list, &here);
         return (result, list);
     }
     if !root.is_dir() {
         result.bytes = on_disk(&root);
+        list_unreadable(&mut list, &here);
         return (result, list);
     }
     let Ok(volume) = sys::volume(path, &root) else {

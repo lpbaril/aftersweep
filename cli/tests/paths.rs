@@ -418,3 +418,30 @@ fn lossless_json_keeps_the_native_string() {
     let from_json: LosslessPath = serde_json::from_str(r#"{"utf8":"x/y"}"#).unwrap();
     assert_eq!(from_json.to_os_string(), OsString::from("x/y"));
 }
+
+#[test]
+fn file_listing_of_a_link_or_a_file_is_unknown_not_empty() {
+    let tmp = TempDir::new().unwrap();
+    let folder = tmp.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("work.txt"), "work\n").unwrap();
+    fs::create_dir_all(folder.join("node_modules/pkg")).unwrap();
+    fs::write(folder.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    let skip = |name: &std::ffi::OsStr| name == "node_modules";
+
+    let (size, files) = paths::dir_size_and_files(&folder, &skip);
+    assert_eq!(files.files, vec![std::path::PathBuf::from("work.txt")]);
+    assert!(files.unreadable.is_empty());
+    assert!(size.bytes > 0);
+
+    let file = folder.join("work.txt");
+    let (_, files) = paths::dir_size_and_files(&file, &skip);
+    assert!(files.files.is_empty());
+    assert_eq!(files.unreadable, vec![std::path::PathBuf::new()]);
+
+    let link = tmp.path().join("link");
+    link_dir(&folder, &link);
+    let (_, files) = paths::dir_size_and_files(&link, &skip);
+    assert!(files.files.is_empty());
+    assert_eq!(files.unreadable, vec![std::path::PathBuf::new()]);
+}

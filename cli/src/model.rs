@@ -77,7 +77,9 @@ pub mod codes {
     pub const HIDDEN_BY_SETTINGS: &str = "hidden_by_settings";
     /// A remote-tracking ref used to count unpushed commits has a reflog whose newest entry was
     /// not written by a fetch, pull, push or clone, or doesn't set the ref's current value (or
-    /// can't be read), so it may not match the remote. A ref with no reflog (packed by `clone`) is accepted.
+    /// can't be read), so it may not match the remote. A ref with no reflog (packed by `clone`) is
+    /// accepted. Also when how the refs are stored can't be told, or a worktree's own config sets
+    /// an `extensions.*` key.
     pub const UNVERIFIED_REMOTE_REF: &str = "unverified_remote_ref";
     /// The worktree is locked (`git worktree lock`): someone marked it as kept.
     pub const LOCKED_WORKTREE: &str = "locked_worktree";
