@@ -439,10 +439,14 @@ final class AgentLeftoverDetectorTests: XCTestCase {
         let repo = mac.gitRepo(home.appendingPathComponent("proj"))
         let wt = repo.appendingPathComponent(".worktrees/wt")
         mac.git(["worktree", "add", "-q", wt.path, "-b", "x"], in: repo)
-        // A git that answers `worktree list` but hangs on everything else.
+        // A git that answers `worktree list` (and the object-format question asked before it) but hangs on
+        // everything else.
         let real = "/usr/bin/git"
         let picky = try script("picky-git", """
-        for a in "$@"; do [ "$a" = worktree ] && exec \(real) "$@"; [ "$a" = version ] && exec \(real) "$@"; done
+        for a in "$@"; do
+          [ "$a" = worktree ] && exec \(real) "$@"; [ "$a" = version ] && exec \(real) "$@"
+          [ "$a" = --show-object-format ] && exec \(real) "$@"
+        done
         exec sleep 20
         """)
         let d = detector(git: GitRunner(executable: picky, timeout: 0.5))

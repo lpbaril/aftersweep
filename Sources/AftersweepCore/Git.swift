@@ -4,6 +4,10 @@ import Foundation
 /// Always passes `--no-optional-locks` (so asking never rewrites the index) and never prompts.
 /// Always passes `--attr-source=<empty tree>` too, so no `.gitattributes` in the folder is read and no filter or
 /// textconv driver can be selected by one, even if the agent writes it between a check and the command (git 2.40+).
+/// The empty tree is named by its full id in the repository's own object format (asked first with
+/// `rev-parse --show-object-format`): git reads a shorter hex string as a ref before an object id, so in a SHA-256
+/// repository the SHA-1 id could be a branch the agent made. An answer other than `sha1` or `sha256`, or none, fails
+/// the run without running the command.
 /// `.git/info/attributes` is still read (no option turns it off): callers refuse repos that have one.
 /// Signature checks, pagers and gpg are switched off on the command line, which beats any repo config.
 /// Every run has a hard timeout: an agent can make git block (an include naming a FIFO, say), so a run that takes
@@ -22,8 +26,39 @@ public struct GitRunner: Sendable {
 
     private final class Box: @unchecked Sendable { let lock = NSLock(); var data = Data() }
 
-    /// git's well-known empty tree.
-    static let emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    /// git's well-known empty tree, by its full id in each object format.
+    static let emptyTreeSHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    static let emptyTreeSHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+
+    /// The empty tree's full id for an object format `rev-parse --show-object-format` printed; nil for any other answer.
+    static func emptyTree(objectFormat answer: String) -> String? {
+        switch answer {
+        case "sha1\n": return emptyTreeSHA1
+        case "sha256\n": return emptyTreeSHA256
+        default: return nil
+        }
+    }
+
+    /// Commands that may run where there is no repository: they get the SHA-1 empty tree without asking.
+    /// `version` is how `supportsAttrSource` checks that git takes the option at all; `config` never reads attributes
+    /// (and `config --file` needs no repository); `clone` and `init` make a repository with no config of its own, so
+    /// no filter driver an attribute could select is defined.
+    static let repositoryFree: Set<String> = ["version", "config", "clone", "init"]
+
+    /// git's own options that take their value as the next argument.
+    static let optionsWithValue: Set<String> = ["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"]
+
+    /// Splits `args` into git's own options (before the command, such as `-c` or `--git-dir`) and the command's name.
+    static func split(_ args: [String]) -> (options: [String], command: String?) {
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if optionsWithValue.contains(a) { i += 2; continue }
+            if a.hasPrefix("-") { i += 1; continue }
+            return (Array(args[..<i]), a)
+        }
+        return (args, nil)
+    }
 
     private final class Support: @unchecked Sendable {
         let lock = NSLock()
@@ -45,6 +80,7 @@ public struct GitRunner: Sendable {
 
     /// Options that come before every command. Command-line `-c` beats the repository's own config.
     /// `status.showUntrackedFiles=all` and `core.excludesFile=/dev/null` keep repo settings from hiding new files.
+    /// `--attr-source` comes last, added by `run` for the repository's object format.
     static let fixedOptions = [
         "--no-optional-locks", "--no-pager",
         "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -58,7 +94,6 @@ public struct GitRunner: Sendable {
         "-c", "log.showSignature=false", "-c", "gpg.program=/usr/bin/false",
         "-c", "gpg.openpgp.program=/usr/bin/false", "-c", "gpg.ssh.program=/usr/bin/false",
         "-c", "gpg.x509.program=/usr/bin/false", "-c", "core.pager=cat",
-        "--attr-source=\(emptyTree)",
     ]
 
     /// The one rule for "new files that hold work", used both to report a leftover dirty and to save its new files:
@@ -67,13 +102,38 @@ public struct GitRunner: Sendable {
     /// apply to `ls-files`. Which `.gitignore` files may count is checked separately (`AgentLeftoverDetector`).
     public static let untrackedFiles = ["ls-files", "--others", "--exclude-per-directory=.gitignore", "-z"]
 
+    /// Status a run reports when the repository's object format couldn't be told (git's own status for a fatal error,
+    /// never 1, which some commands use for "no").
+    public static let unknownFormatStatus: Int32 = 128
+
     /// Runs git in `dir`; `input` (if any) is written to its standard input. After `timeout` seconds git is killed
     /// and the result is `timedOutStatus` with "git timed out" in stderr.
+    /// The repository's object format is asked first (with git's own options from `args`, so `--git-dir` counts); if
+    /// that fails or names another format, the command isn't run and the result is that failure, with no output.
     public func run(_ args: [String], in dir: URL, input: Data? = nil) -> (status: Int32, out: String, err: String) {
+        let (options, command) = Self.split(args)
+        let tree: String
+        if let command, Self.repositoryFree.contains(command) {
+            tree = Self.emptyTreeSHA1
+        } else {
+            // `rev-parse` reads no attributes, so it needs no `--attr-source`.
+            let f = execute(Self.fixedOptions + options + ["rev-parse", "--show-object-format"], in: dir, input: nil)
+            guard f.status == 0, let t = Self.emptyTree(objectFormat: f.out) else {
+                let status = f.status == Self.timedOutStatus ? f.status : Self.unknownFormatStatus
+                let why = f.status == 0 ? "unknown object format: \(f.out.prefix(80))\n" : f.err
+                return (status, "", why.isEmpty ? "git could not tell the repository's object format\n" : why)
+            }
+            tree = t
+        }
+        return execute(Self.fixedOptions + ["--attr-source=\(tree)"] + args, in: dir, input: input)
+    }
+
+    /// Runs git with exactly `arguments` in `dir`, in the cleaned environment, with the timeout.
+    private func execute(_ arguments: [String], in dir: URL, input: Data?) -> (status: Int32, out: String, err: String) {
         let p = Process()
         p.executableURL = executable
         // Repos here were made by agents: never let their config or hooks run commands during a read.
-        p.arguments = Self.fixedOptions + args
+        p.arguments = arguments
         p.currentDirectoryURL = dir
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
         env["GIT_TERMINAL_PROMPT"] = "0"
