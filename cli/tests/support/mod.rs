@@ -1,0 +1,89 @@
+//! Test support: a fake home folder with real git repositories inside a temp folder.
+//! Never touches the real home folder, real repositories or real agent history.
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+
+pub struct FakeHome {
+    dir: TempDir,
+    git_config: PathBuf,
+}
+
+impl FakeHome {
+    pub fn new() -> FakeHome {
+        let dir = TempDir::new().expect("create temp folder");
+        // Empty global and system git config, so nothing from the real machine leaks in.
+        let git_config = dir.path().join("empty-gitconfig");
+        fs::write(&git_config, "").unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        FakeHome { dir, git_config }
+    }
+
+    /// The fake home folder (inside the temp folder).
+    pub fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    /// Writes a file under the fake home, creating folders as needed.
+    pub fn write(&self, rel: &str, contents: &str) -> PathBuf {
+        let path = self.home().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    /// Makes a git repository at `rel` (under the fake home) with one commit.
+    pub fn repo(&self, rel: &str) -> PathBuf {
+        let path = self.home().join(rel);
+        fs::create_dir_all(&path).unwrap();
+        self.git(&path, &["init", "--quiet", "--initial-branch=main"]);
+        fs::write(path.join("README.md"), "fake repo\n").unwrap();
+        self.git(&path, &["add", "README.md"]);
+        self.git(&path, &["commit", "--quiet", "-m", "Initial commit"]);
+        path
+    }
+
+    /// Adds a worktree of `repo` at `rel` (under the fake home); a new branch, or detached when `None`.
+    pub fn worktree(&self, repo: &Path, rel: &str, branch: Option<&str>) -> PathBuf {
+        let path = self.home().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = path.to_str().unwrap();
+        match branch {
+            Some(name) => self.git(repo, &["worktree", "add", "--quiet", "-b", name, target]),
+            None => self.git(repo, &["worktree", "add", "--quiet", "--detach", target]),
+        }
+        path
+    }
+
+    /// Sets the access and modification times of `path` to `days` days ago.
+    pub fn touch_old(&self, path: &Path, days: u64) {
+        let when = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let time = filetime::FileTime::from_system_time(when);
+        filetime::set_file_times(path, time, time).unwrap();
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", &self.git_config)
+            .env("GIT_CONFIG_SYSTEM", &self.git_config)
+            .env("GIT_AUTHOR_NAME", "Test Author")
+            .env("GIT_AUTHOR_EMAIL", "author@example.com")
+            .env("GIT_COMMITTER_NAME", "Test Author")
+            .env("GIT_COMMITTER_EMAIL", "author@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
