@@ -75,8 +75,9 @@ pub mod codes {
     /// The repository's `info/exclude`, or a local or worktree setting
     /// (`status.showUntrackedFiles`, `core.excludesFile`), can hide new files from git.
     pub const HIDDEN_BY_SETTINGS: &str = "hidden_by_settings";
-    /// A remote-tracking ref used to count unpushed commits was not last set by a fetch, pull,
-    /// push or clone (or its log is missing), so it may not match the remote.
+    /// A remote-tracking ref used to count unpushed commits has a reflog whose newest entry was
+    /// not written by a fetch, pull, push or clone (or can't be read), so it may not match the
+    /// remote. A ref with no reflog (packed by `clone`) is accepted.
     pub const UNVERIFIED_REMOTE_REF: &str = "unverified_remote_ref";
     /// The worktree is locked (`git worktree lock`): someone marked it as kept.
     pub const LOCKED_WORKTREE: &str = "locked_worktree";

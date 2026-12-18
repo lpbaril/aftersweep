@@ -207,12 +207,14 @@ fn unpushed(
 /// The newest reflog messages that show git itself set a remote-tracking ref from the remote.
 const REMOTE_REF_UPDATES: [&str; 5] = ["fetch", "pull", "push", "clone", "update by push"];
 
-/// R16: every ref under `refs/remotes/<name>/` of the `remotes` used must have a reflog (in the
-/// common git folder, read directly: no git command, no `rev-parse`) whose newest entry was written
-/// by a fetch, pull, push or clone and sets the ref to what it holds now. A symbolic ref must point
-/// inside those same refs. Anything else (a ref made with `update-ref`, a missing or unreadable
-/// log, a reftable repository) is an `unverified_remote_ref` problem. Known limit: a reflog message
-/// can be forged by hand (`update-ref -m fetch`).
+/// R16b: every ref under `refs/remotes/<name>/` of the `remotes` used that has a reflog (in the
+/// common git folder, read directly: no git command, no `rev-parse`) must have been last set by a
+/// fetch, pull, push or clone: a ref moved with `update-ref` (empty or custom message) is an
+/// `unverified_remote_ref` problem, as is a reflog that can't be read or parsed. A ref with no
+/// reflog at all is accepted: `clone` writes remote-tracking refs to `packed-refs` without one,
+/// and reftable repositories keep none. A symbolic ref must point inside those same refs. Known
+/// limits: a reflog deleted after `update-ref`, or a forged message (`update-ref -m fetch`), is
+/// not caught; proving a push would need the network, which the scan never uses.
 fn verify_remote_refs(
     git: &Git,
     dir: &Path,
@@ -237,7 +239,7 @@ fn verify_remote_refs(
     }
     for line in refs.out.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let fields: Vec<&[u8]> = line.split(|b| *b == 0).collect();
-        let [name, object, symref] = fields[..] else {
+        let [name, _object, symref] = fields[..] else {
             f.problems.push(Problem::new(
                 codes::GIT_FAILED,
                 "for-each-ref printed something that was not understood",
@@ -246,7 +248,7 @@ fn verify_remote_refs(
         };
         let name_text = String::from_utf8_lossy(name);
         let trusted = if symref.is_empty() {
-            reflog_from_remote(&info.common_dir, name, object)
+            reflog_from_remote(&info.common_dir, name)
         } else {
             let target = String::from_utf8_lossy(symref);
             prefixes.iter().any(|p| target.starts_with(p.as_str()))
@@ -265,28 +267,30 @@ fn verify_remote_refs(
     Ok(())
 }
 
-/// True when the newest entry of `<common>/logs/<name>` was written by git talking to the remote
-/// and sets the ref to `object`. Reads at most the last 64 KiB.
-fn reflog_from_remote(common_dir: &Path, name: &[u8], object: &[u8]) -> bool {
-    let Ok(tail) = read_file_tail(
+/// True when `<common>/logs/<name>` doesn't exist, or its newest entry was written by git talking
+/// to the remote. Reads at most the last 64 KiB; a log that can't be read or parsed is false.
+fn reflog_from_remote(common_dir: &Path, name: &[u8]) -> bool {
+    let tail = match read_file_tail(
         &common_dir.join("logs").join(path_from_git(name)),
         64 * 1024,
-    ) else {
-        return false;
+    ) {
+        Ok(tail) => tail,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
     };
     let Some(last) = tail.split(|b| *b == b'\n').rev().find(|l| !l.is_empty()) else {
         return false;
     };
-    // `<old> <new> <who> <when> <zone>\t<message>`
-    let Some(tab) = last.iter().position(|b| *b == b'\t') else {
-        return false;
+    // `<old> <new> <who> <when> <zone>[\t<message>]`: no tab means an empty message.
+    let (head, message) = match last.iter().position(|b| *b == b'\t') {
+        Some(tab) => (&last[..tab], &last[tab + 1..]),
+        None => (last, &b""[..]),
     };
-    let (head, message) = (&last[..tab], &last[tab + 1..]);
-    let new = head.split(|b| *b == b' ').nth(1);
-    new == Some(object)
-        && REMOTE_REF_UPDATES
-            .iter()
-            .any(|m| message.starts_with(m.as_bytes()))
+    let is_id = |f: &[u8]| matches!(f.len(), 40 | 64) && f.iter().all(u8::is_ascii_hexdigit);
+    let mut fields = head.split(|b| *b == b' ');
+    let ids = fields.next().is_some_and(is_id) && fields.next().is_some_and(is_id);
+    ids && REMOTE_REF_UPDATES
+        .iter()
+        .any(|m| message.starts_with(m.as_bytes()))
 }
 
 /// What is read about the repository before anything else runs.

@@ -559,6 +559,36 @@ fn remote_ref_not_set_by_a_fetch_is_not_trusted() {
 }
 
 #[test]
+fn fresh_clone_remote_refs_without_reflog_are_trusted() {
+    let fake = FakeHome::new();
+    let origin = repo_with_remote(&fake, "proj");
+    fake.git(&origin, &["checkout", "-q", "-b", "feature"]);
+    add_commit(&fake, "f.txt", &origin);
+    fake.git(&origin, &["push", "-q", "origin", "feature"]);
+    let bare = fake.root().join("proj-origin.git");
+    let clone = fake.home().join("clone");
+    fake.git(
+        &fake.home(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    // clone packs the remote-tracking refs and writes no reflog for them.
+    let packed = fs::read_to_string(clone.join(".git/packed-refs")).unwrap();
+    assert!(packed.contains("refs/remotes/origin/feature"), "{packed}");
+    assert!(!clone.join(".git/logs/refs/remotes/origin/feature").exists());
+
+    let wt = fake.worktree(&clone, "wt", Some("x"));
+    add_commit(&fake, "local.txt", &wt);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+    assert_eq!(item.unpushed, Some(1));
+}
+
+#[test]
 fn remote_ref_from_a_real_fetch_is_trusted() {
     let fake = FakeHome::new();
     let repo = repo_with_remote(&fake, "proj");
@@ -739,9 +769,7 @@ fn unusual_repo_states_are_never_clean() {
     let item = inspect_worktree(&git(), &wt);
     assert_eq!(item.unpushed, Some(1), "{item:#?}");
     assert_eq!(item.dirty, Some(paths(&["new.txt"])));
-    // R16: clone writes `origin/main` to packed-refs with no reflog, so it can't be verified.
-    let codes: Vec<&str> = item.problems.iter().map(|p| p.code.as_str()).collect();
-    assert_eq!(codes, ["unverified_remote_ref"], "{:?}", item.problems);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
 
     // Sparse checkout: files outside the cone are skip-worktree entries, which hide changes.
     let repo = fake.repo("sparse");
