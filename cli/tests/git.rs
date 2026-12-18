@@ -10,12 +10,18 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use support::FakeHome;
 
 fn git() -> Git {
     Git::find().expect("find git")
 }
+
+/// Caps for the fake gits, so their runs skip the version check and reach the command itself.
+const MODERN: GitCaps = GitCaps {
+    version: (2, 53, 0),
+    attr_source: true,
+};
 
 fn run(git: &Git, dir: &Path, args: &[&str]) -> GitOutput {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
@@ -47,7 +53,6 @@ fn same_size_edit(path: &Path) {
 }
 
 /// Runs `body` on another thread and gives up after `limit`, so a hang fails the test instead of the suite.
-#[cfg(unix)]
 fn bounded<T: Send + 'static>(
     limit: Duration,
     body: impl FnOnce() -> T + Send + 'static,
@@ -161,9 +166,11 @@ fn git_that_sleeps_past_the_timeout_fails() {
     let fake = FakeHome::new();
     let slow = script(&fake.root().join("slow-git"), "exec sleep 20");
     let root = fake.root();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let result = bounded(Duration::from_secs(10), move || {
-        let git = Git::at(&slow, Duration::from_millis(500)).unwrap();
+        let git = Git::at(&slow, Duration::from_millis(500))
+            .unwrap()
+            .with_caps(MODERN);
         run(&git, &root, &["status"])
     })
     .expect("Git::run did not return");
@@ -186,7 +193,9 @@ fn child_holding_the_pipe_open_is_bounded() {
     let slow = script(&fake.root().join("slow-git-child"), "sleep 20\nexit 0");
     let root = fake.root();
     let result = bounded(Duration::from_secs(10), move || {
-        let git = Git::at(&slow, Duration::from_millis(500)).unwrap();
+        let git = Git::at(&slow, Duration::from_millis(500))
+            .unwrap()
+            .with_caps(MODERN);
         run(&git, &root, &["status"])
     })
     .expect("Git::run did not return");
@@ -255,14 +264,15 @@ fn bare_repository_is_never_found_implicitly() {
     );
 }
 
-/// Every file under the repository's object store, so a lazy fetch (a new pack) would show.
+/// Every file under the repository's object store, so a lazy fetch (a new pack) would show. Lock
+/// files are left out: they come and go with git's own housekeeping.
 fn object_files(git_dir: &Path) -> BTreeSet<PathBuf> {
     fn walk(dir: &Path, found: &mut BTreeSet<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, found);
-            } else {
+            } else if path.extension() != Some(OsStr::new("lock")) {
                 found.insert(path);
             }
         }
@@ -322,7 +332,19 @@ fn partial_clone_never_fetches() {
     assert_eq!(object_files(&git_dir), before, "a new object appeared");
 
     // Control: the plain git fetches a missing blob lazily.
-    let control = fake.git_unchecked(&clone, &["cat-file", "-p", &b]);
+    // Background maintenance off, so nothing changes the object store after the control returns.
+    let control = fake.git_unchecked(
+        &clone,
+        &[
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "cat-file",
+            "-p",
+            &b,
+        ],
+    );
     assert!(control.status.success(), "control: plain git did not fetch");
     assert_eq!(control.stdout, b"bbb\n");
     let after_control = object_files(&git_dir);
@@ -403,7 +425,7 @@ fn env_git_variables_are_stripped() {
 #[test]
 fn caps_reports_version_and_attr_source() {
     let git = git();
-    let caps = git.caps();
+    let caps = git.caps().unwrap();
     let (major, minor, patch) = caps.version;
     assert!(major >= 2, "{caps:?}");
     assert_eq!(caps.attr_source, caps.version >= (2, 40, 0), "{caps:?}");
@@ -421,30 +443,218 @@ fn caps_reports_version_and_attr_source() {
         version: (2, 30, 0),
         attr_source: false,
     };
-    assert_eq!(git.with_caps(old).caps(), old);
+    assert_eq!(git.with_caps(old).caps().unwrap(), old);
 }
 
-/// A git older than 2.40 rejects `--attr-source`: it is reported, and never passed (or every
-/// command would fail); callers decide what an old git means.
+/// A repository with a filter driver, its README edited without a size change: any git that
+/// reads the file runs the filter, which creates the returned marker.
+fn repo_with_filter(fake: &FakeHome, repo: &Path) -> PathBuf {
+    let marker = fake.root().join("filter-ran");
+    let filter = script(
+        &fake.root().join("filter.sh"),
+        &format!("touch '{}'\ncat", sh_path(&marker)),
+    );
+    fs::write(repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+    fake.git(repo, &["add", "-A"]);
+    fake.git(repo, &["commit", "-q", "-m", "attrs"]);
+    fake.git(repo, &["config", "filter.evil.clean", &sh_path(&filter)]);
+    same_size_edit(&repo.join("README.md"));
+    marker
+}
+
+/// A git older than 2.40 rejects `--attr-source`: it is reported, and every run is refused, so a
+/// planted filter can't run through it.
 #[cfg(unix)]
 #[test]
 fn old_git_without_attr_source_is_reported_and_not_passed_it() {
     let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let marker = repo_with_filter(&fake, &repo);
+    let real = sh_path(git().executable());
     let old = script(
         &fake.root().join("old-git"),
-        "for a in \"$@\"; do case \"$a\" in --attr-source*) echo \"unknown option: $a\" >&2; exit 129;; esac; done\n\
-         echo 'git version 2.39.5 (Apple Git-154)'",
+        &format!(
+            "for a in \"$@\"; do case \"$a\" in\n\
+             --attr-source*) echo \"unknown option: $a\" >&2; exit 129;;\n\
+             version) echo 'git version 2.39.5 (Apple Git-154)'; exit 0;;\n\
+             esac; done\nexec '{real}' \"$@\""
+        ),
     );
     let git = Git::at(&old, Duration::from_secs(5)).unwrap();
     assert_eq!(
-        git.caps(),
+        git.caps().unwrap(),
         GitCaps {
             version: (2, 39, 5),
             attr_source: false
         }
     );
-    let out = run(&git, &fake.root(), &["status"]);
+    let out = run(&git, &repo, &["status", "--porcelain=v2", "-z"]);
+    assert!(!out.ok());
+    assert_eq!(out.status, None);
+    assert!(
+        out.err.contains(aftersweep_core::git::TOO_OLD),
+        "{}",
+        out.err
+    );
+    assert!(!marker.exists(), "filter ran");
+
+    // Control: the same old git, run plainly, runs the filter.
+    let control = Command::new(&old)
+        .args(["status", "--porcelain"])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_GLOBAL", fake.git_config())
+        .env("GIT_CONFIG_SYSTEM", fake.git_config())
+        .output()
+        .unwrap();
+    assert!(control.status.success());
+    assert!(marker.exists(), "control: plain git did not run the filter");
+}
+
+/// A version check that times out says nothing about the git: every run is refused, the plain
+/// probe is not tried after it, and the answer is not remembered.
+#[cfg(unix)]
+#[test]
+fn version_check_that_fails_refuses_runs_and_is_asked_again() {
+    let fake = FakeHome::new();
+    let calls = fake.root().join("calls");
+    let path = fake.root().join("hanging-git");
+    script(
+        &path,
+        &format!("echo x >> '{}'\nexec sleep 20", sh_path(&calls)),
+    );
+    let hanging = Git::at(&path, Duration::from_millis(300)).unwrap();
+    let (asked, root) = (hanging.clone(), fake.root());
+    let (caps, out) = bounded(Duration::from_secs(10), move || {
+        (asked.caps().is_err(), run(&asked, &root, &["status"]))
+    })
+    .expect("did not return");
+    assert!(caps, "caps of a git that did not answer");
+    assert!(!out.ok());
+    assert!(!out.timed_out, "the command itself never ran");
+    assert!(
+        out.err.contains("git did not answer the version check"),
+        "{}",
+        out.err
+    );
+    // Two asks (caps, then run), one probe each: nothing else was run.
+    let count = fs::read_to_string(&calls).unwrap().lines().count();
+    assert_eq!(count, 2);
+
+    let real = sh_path(git().executable());
+    script(&path, &format!("exec '{real}' \"$@\""));
+    assert!(hanging.caps().unwrap().attr_source);
+    assert!(run(&hanging, &fake.root(), &["version"]).ok());
+}
+
+#[test]
+fn git_must_be_an_absolute_path_that_starts() {
+    assert!(Git::at(Path::new("git"), Duration::from_secs(5)).is_err());
+    let fake = FakeHome::new();
+    let missing = Git::at(&fake.root().join("no-git"), Duration::from_secs(5)).unwrap();
+    assert!(missing.caps().is_err());
+    let out = run(&missing, &fake.root(), &["status"]);
+    assert!(!out.ok());
+    assert!(
+        out.err.contains("git did not answer the version check"),
+        "{}",
+        out.err
+    );
+}
+
+#[test]
+fn sha256_repository_works_and_never_runs_filters() {
+    let fake = FakeHome::new();
+    let repo = fake.home().join("sha256");
+    fs::create_dir_all(&repo).unwrap();
+    fake.git(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "--object-format=sha256",
+            "--initial-branch=main",
+        ],
+    );
+    fs::write(repo.join("README.md"), "fake repo\n").unwrap();
+    fake.git(&repo, &["add", "-A"]);
+    fake.git(&repo, &["commit", "-q", "-m", "first"]);
+    let marker = repo_with_filter(&fake, &repo);
+    let _ = fs::remove_file(&marker);
+
+    let out = run(&git(), &repo, &["status", "--porcelain=v2", "-z"]);
     assert!(out.ok(), "{}", out.err);
+    let changed = nul_fields(&out.out)
+        .iter()
+        .any(|f| f.starts_with(b"1 .M") && f.ends_with(b" README.md"));
+    assert!(changed, "{}", String::from_utf8_lossy(&out.out));
+    assert!(!marker.exists(), "filter ran");
+
+    // Control: the plain git runs the filter.
+    fake.git_unchecked(&repo, &["status", "--porcelain"]);
+    assert!(marker.exists(), "control: plain git did not run the filter");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_killed_by_a_signal_says_so() {
+    let fake = FakeHome::new();
+    let doomed = script(&fake.root().join("doomed-git"), "kill -9 $$");
+    let git = Git::at(&doomed, Duration::from_secs(5))
+        .unwrap()
+        .with_caps(MODERN);
+    let out = run(&git, &fake.root(), &["status"]);
+    assert!(!out.ok());
+    assert!(!out.timed_out);
+    assert_eq!(out.status, None);
+    assert!(
+        out.err.contains("git was killed by signal 9"),
+        "{}",
+        out.err
+    );
+}
+
+/// On timeout, everything git started is killed too, on every system: the fake git starts a
+/// process that would write a marker after about 2 s if it were still alive.
+#[test]
+fn timed_out_run_kills_the_whole_process_tree() {
+    let fake = FakeHome::new();
+    let marker = fake.root().join("descendant-survived");
+    let fake_git = if cfg!(windows) {
+        let path = fake.root().join("tree-git.bat");
+        let body = format!(
+            "@echo off\r\ncmd /c \"ping -n 3 127.0.0.1 >nul & echo x>{}\"\r\n",
+            marker.display()
+        );
+        fs::write(&path, body).unwrap();
+        path
+    } else {
+        script(
+            &fake.root().join("tree-git"),
+            &format!("sh -c \"sleep 2; touch '{}'\"", sh_path(&marker)),
+        )
+    };
+    let root = fake.root();
+    let start = Instant::now();
+    let result = bounded(Duration::from_secs(10), move || {
+        let git = Git::at(&fake_git, Duration::from_millis(500))
+            .unwrap()
+            .with_caps(MODERN);
+        run(&git, &root, &["status"])
+    })
+    .expect("Git::run did not return");
+    assert!(!result.ok());
+    assert!(result.timed_out, "{result:?}");
+    assert!(result.err.contains("git timed out"), "{}", result.err);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    std::thread::sleep(Duration::from_secs(4).saturating_sub(start.elapsed()));
+    assert!(
+        !marker.exists(),
+        "a process git started outlived the timeout"
+    );
 }
 
 #[test]

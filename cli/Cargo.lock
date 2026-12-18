@@ -9,7 +9,9 @@ dependencies = [
  "assert_cmd",
  "clap",
  "filetime",
+ "libc",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

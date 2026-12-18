@@ -1,14 +1,15 @@
 //! The one hardened runner for every git command (port of `Git.swift`).
 //!
 //! Repositories here were made by agents, so their config, hooks and attributes must never run a
-//! program during a read: hooks, fsmonitor, filters, textconv, pagers and gpg are switched off on
-//! the command line, which beats any repository config. `--attr-source=<empty tree>` means no
-//! `.gitattributes` in the folder is read, so no filter or textconv driver can be selected by one
-//! (git 2.40+; see [`GitCaps::attr_source`]). `.git/info/attributes` is still read (no option turns it
-//! off): callers refuse repositories that have one. Nothing is ever fetched: lazy fetching and every
-//! transport are off. Every run has a hard timeout, since an agent can make git block (an include
-//! naming a FIFO, say): a run that takes longer is killed and reported as failed, never as an empty
-//! answer.
+//! program during a read: hooks, fsmonitor, filters, textconv, pagers, gpg, credential helpers and
+//! background maintenance are switched off on the command line, which beats any repository config.
+//! `--attr-source=<empty tree>` means no `.gitattributes` in the folder is read, so no filter or
+//! textconv driver can be selected by one. That option needs git 2.40+: an older git is refused
+//! (see [`Git::run`]). `.git/info/attributes` is still read (no option turns it off): callers refuse
+//! repositories that have one. Nothing is ever fetched: lazy fetching and every transport are off.
+//! Every run has a hard timeout, since an agent can make git block (an include naming a FIFO, say):
+//! a run that takes longer is killed with everything it started and reported as failed, never as
+//! an empty answer.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -25,8 +26,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long one git command may take before it is killed.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// git's well-known empty tree.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// What `run` answers, without running anything, when this git has no `--attr-source`.
+pub const TOO_OLD: &str = "git too old to run safely (needs 2.40+)";
+
+/// git's well-known empty tree, in SHA-1 and SHA-256 repositories.
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 /// A git executable plus the private folder its runs use. Cheap to clone; clones share the folder,
 /// which is removed when the last one is dropped.
@@ -38,7 +43,8 @@ pub struct Git {
     caps: Arc<OnceLock<GitCaps>>,
 }
 
-/// What one git run produced. `status` is `None` when git could not be started or was killed.
+/// What one git run produced. `status` is `None` when git was not run, could not be started, was
+/// killed or died by a signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitOutput {
     pub status: Option<i32>,
@@ -52,16 +58,24 @@ impl GitOutput {
     pub fn ok(&self) -> bool {
         self.status == Some(0) && !self.timed_out
     }
+
+    /// A run that was refused before git was started.
+    fn refused(why: &str) -> GitOutput {
+        GitOutput {
+            status: None,
+            out: Vec::new(),
+            err: format!("{why}\n"),
+            timed_out: false,
+        }
+    }
 }
 
 /// What this git can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GitCaps {
-    /// `(major, minor, patch)` from `git version`; `(0, 0, 0)` when it could not be read.
+    /// `(major, minor, patch)` from `git version`.
     pub version: (u32, u32, u32),
-    /// False when this git rejects `--attr-source` (older than 2.40). Its runs then go without it,
-    /// so a `.gitattributes` in the folder could select a filter: callers must treat every git fact
-    /// from such a git as unknown.
+    /// False when this git rejects `--attr-source` (older than 2.40): every `run` is then refused.
     pub attr_source: bool,
 }
 
@@ -69,16 +83,30 @@ pub struct GitCaps {
 pub enum GitError {
     /// No usable git executable was found.
     NotFound,
+    /// The git executable was given as a relative path, which would depend on the current folder.
+    NotAbsolute(PathBuf),
     /// The private folder for git's empty config could not be made.
     PrivateFolder(io::Error),
+    /// `git version` timed out, could not be started or gave no version: what this git can do is
+    /// unknown. Holds what it said.
+    VersionCheck(String),
 }
 
 impl fmt::Display for GitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GitError::NotFound => write!(f, "git was not found"),
+            GitError::NotAbsolute(path) => {
+                write!(f, "git must be an absolute path: {}", path.display())
+            }
             GitError::PrivateFolder(e) => {
                 write!(f, "could not make a private temp folder for git: {e}")
+            }
+            GitError::VersionCheck(detail) if detail.is_empty() => {
+                write!(f, "git did not answer the version check")
+            }
+            GitError::VersionCheck(detail) => {
+                write!(f, "git did not answer the version check\n{detail}")
             }
         }
     }
@@ -111,8 +139,12 @@ impl Git {
         Git::at(&found.ok_or(GitError::NotFound)?, DEFAULT_TIMEOUT)
     }
 
-    /// The runner for a specific git executable and timeout (used by `find` and by tests).
+    /// The runner for a specific git executable (an absolute path) and timeout; used by `find` and
+    /// by tests.
     pub fn at(executable: &Path, timeout: Duration) -> Result<Git, GitError> {
+        if !executable.is_absolute() {
+            return Err(GitError::NotAbsolute(executable.to_path_buf()));
+        }
         Ok(Git {
             executable: executable.to_path_buf(),
             timeout,
@@ -121,8 +153,9 @@ impl Git {
         })
     }
 
-    /// Test hook: the same runner, reporting `caps` instead of what this git can do. Only what
-    /// `caps()` reports changes (and with it whether `run` passes `--attr-source`).
+    /// Tests only: the same runner, reporting `caps` instead of asking git. Only what `caps()`
+    /// reports changes, and with it whether `run` refuses to run.
+    #[doc(hidden)]
     pub fn with_caps(mut self, caps: GitCaps) -> Git {
         self.caps = Arc::new(OnceLock::from(caps));
         self
@@ -132,40 +165,73 @@ impl Git {
         &self.executable
     }
 
-    /// What this git can do; asked once (by running `git version`) and remembered.
-    pub fn caps(&self) -> GitCaps {
-        *self.caps.get_or_init(|| {
-            let dir = &self.private.path;
-            let with_attr = self.launch(true, &[OsStr::new("version")], dir);
-            let (version_out, attr_source) = if with_attr.ok() {
-                (with_attr, true)
-            } else {
-                (self.launch(false, &[OsStr::new("version")], dir), false)
-            };
-            let version = if version_out.ok() {
-                parse_version(&version_out.out)
-            } else {
-                None
-            };
-            GitCaps {
-                version: version.unwrap_or((0, 0, 0)),
-                attr_source,
-            }
-        })
+    /// What this git can do, asked by running `git version` and remembered once known. A version
+    /// check that times out or can't start is an error and is not remembered: the next call asks
+    /// again.
+    pub fn caps(&self) -> Result<GitCaps, GitError> {
+        if let Some(caps) = self.caps.get() {
+            return Ok(*caps);
+        }
+        let caps = self.probe()?;
+        Ok(*self.caps.get_or_init(|| caps))
     }
 
-    /// Runs git in `dir` with the fixed options and a clean environment. After the timeout git is
-    /// killed and the result is failed and `timed_out`, with "git timed out" in `err`.
+    /// Old means: git ran, rejected `--attr-source` as an option, and answered plain `version`.
+    fn probe(&self) -> Result<GitCaps, GitError> {
+        let dir = &self.private.path;
+        let version = [OsStr::new("version")];
+        let unknown = |out: &GitOutput| GitError::VersionCheck(out.err.trim().to_string());
+        let with_attr = self.launch(Some(EMPTY_TREE_SHA1), &version, dir);
+        if with_attr.ok() {
+            let version = parse_version(&with_attr.out).ok_or_else(|| unknown(&with_attr))?;
+            return Ok(GitCaps {
+                version,
+                attr_source: true,
+            });
+        }
+        // A timeout, a failed start or a signal says nothing about the option.
+        if with_attr.status.is_none() || !with_attr.err.contains("--attr-source") {
+            return Err(unknown(&with_attr));
+        }
+        let plain = self.launch(None, &version, dir);
+        match parse_version(&plain.out).filter(|_| plain.ok()) {
+            Some(version) => Ok(GitCaps {
+                version,
+                attr_source: false,
+            }),
+            None => Err(unknown(&plain)),
+        }
+    }
+
+    /// Runs git in `dir` with the fixed options and a clean environment. Fails closed: when this
+    /// git has no `--attr-source` (older than 2.40) or its version check failed, nothing is run and
+    /// the result is failed, with [`TOO_OLD`] or "git did not answer the version check" in `err`.
+    /// After the timeout git and everything it started are killed and the result is failed and
+    /// `timed_out`, with "git timed out" in `err`.
     pub fn run(&self, args: &[&OsStr], dir: &Path) -> GitOutput {
-        let attr_source = self.caps().attr_source;
-        self.launch(attr_source, args, dir)
+        match self.caps() {
+            Err(e) => GitOutput::refused(&e.to_string()),
+            Ok(caps) if !caps.attr_source => GitOutput::refused(TOO_OLD),
+            Ok(_) => {
+                let first = self.launch(Some(EMPTY_TREE_SHA1), args, dir);
+                // A SHA-256 repository has its own empty tree; it rejects the SHA-1 one.
+                if first.status == Some(128)
+                    && (first.err.contains("--attr-source")
+                        || first.err.contains("GIT_ATTR_SOURCE"))
+                {
+                    self.launch(Some(EMPTY_TREE_SHA256), args, dir)
+                } else {
+                    first
+                }
+            }
+        }
     }
 
     /// Options that come before every command. Command-line `-c` beats the repository's own config.
     /// `status.showUntrackedFiles=all` and `core.excludesFile=/dev/null` keep repo settings from
-    /// hiding new files. Order as in `Git.swift`, plus `protocol.allow=never` (and `core.longpaths`
-    /// on Windows).
-    fn fixed_options(&self, attr_source: bool) -> Vec<OsString> {
+    /// hiding new files. Order as in `Git.swift`, then no transport, no credential helper, no
+    /// background maintenance (and `core.longpaths` on Windows), then `--attr-source`.
+    fn fixed_options(&self, attr_tree: Option<&str>) -> Vec<OsString> {
         let p = &self.private;
         let (hooks, no_program): (OsString, OsString) = if cfg!(windows) {
             (p.hooks.clone().into(), p.no_program.clone().into())
@@ -201,11 +267,15 @@ impl Git {
         o.extend(c("gpg.x509.program", &no_program));
         o.extend(c("core.pager", OsStr::new("cat")));
         o.extend(c("protocol.allow", OsStr::new("never")));
+        // An empty value resets the list of helpers.
+        o.extend(c("credential.helper", OsStr::new("")));
+        o.extend(c("maintenance.auto", OsStr::new("false")));
+        o.extend(c("gc.auto", OsStr::new("0")));
         if cfg!(windows) {
             o.extend(c("core.longpaths", OsStr::new("true")));
         }
-        if attr_source {
-            o.push(s(&format!("--attr-source={EMPTY_TREE}")));
+        if let Some(tree) = attr_tree {
+            o.push(s(&format!("--attr-source={tree}")));
         }
         o
     }
@@ -239,10 +309,10 @@ impl Git {
         env
     }
 
-    fn launch(&self, attr_source: bool, args: &[&OsStr], dir: &Path) -> GitOutput {
+    fn launch(&self, attr_tree: Option<&str>, args: &[&OsStr], dir: &Path) -> GitOutput {
         let mut command = Command::new(&self.executable);
         command
-            .args(self.fixed_options(attr_source))
+            .args(self.fixed_options(attr_tree))
             .args(args)
             .current_dir(dir)
             .env_clear()
@@ -250,30 +320,31 @@ impl Git {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        ProcessTree::prepare(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
-                return GitOutput {
-                    status: None,
-                    out: Vec::new(),
-                    err: format!("could not start {}: {e}\n", self.executable.display()),
-                    timed_out: false,
-                };
+                let why = format!("could not start {}: {e}", self.executable.display());
+                return GitOutput::refused(&why);
             }
         };
+        let tree = ProcessTree::attach(&child);
         let out = Drain::start(child.stdout.take());
         let err = Drain::start(child.stderr.take());
         let deadline = Instant::now() + self.timeout;
         let exited = match wait_until(&mut child, deadline) {
             Some(status) => {
-                // It exited, but a child it started may still hold the pipes open: that counts as a
-                // timeout too.
+                // It exited, but a process it started may still hold the pipes open: that counts
+                // as a timeout too.
                 let pipes = deadline.max(Instant::now() + Duration::from_secs(1));
                 let drained = out.wait_until(pipes) && err.wait_until(pipes);
+                if !drained {
+                    tree.kill(&mut child);
+                }
                 drained.then_some(status)
             }
             None => {
-                let _ = child.kill();
+                tree.kill(&mut child);
                 let _ = wait_until(&mut child, Instant::now() + Duration::from_secs(5));
                 let pipes = Instant::now() + Duration::from_secs(1);
                 out.wait_until(pipes);
@@ -287,14 +358,36 @@ impl Git {
             err: String::from_utf8_lossy(&err.collected()).into_owned(),
             timed_out: exited.is_none(),
         };
-        if result.timed_out {
-            result.status = None;
-            let secs = self.timeout.as_secs_f64();
-            result
-                .err
-                .push_str(&format!("git timed out after {secs} s\n"));
+        match exited {
+            None => {
+                let secs = self.timeout.as_secs_f64();
+                result
+                    .err
+                    .push_str(&format!("git timed out after {secs} s\n"));
+            }
+            Some(status) => {
+                if let Some(signal) = killed_by(status) {
+                    result
+                        .err
+                        .push_str(&format!("git was killed by signal {signal}\n"));
+                }
+            }
         }
         result
+    }
+}
+
+/// The signal that ended the process, if one did.
+fn killed_by(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
     }
 }
 
@@ -324,18 +417,26 @@ fn parse_version(out: &[u8]) -> Option<(u32, u32, u32)> {
 }
 
 /// The first `git` on `path` whose folder is absolute and not inside `cwd` (which could be a
-/// project an agent controls).
+/// project an agent controls). When `cwd` is a filesystem root (`/`, `C:\`), only the root itself
+/// is skipped: everything is inside a root.
 fn find_on_path(path: &OsStr, cwd: Option<&Path>) -> Option<PathBuf> {
     let name = if cfg!(windows) { "git.exe" } else { "git" };
     let cwd_real = cwd.and_then(|c| fs::canonicalize(c).ok());
+    let inside_one = |dir: &Path, cwd: &Path| {
+        if cwd.parent().is_none() {
+            dir == cwd
+        } else {
+            dir.starts_with(cwd)
+        }
+    };
+    let inside = |dir: &Path| {
+        cwd.is_some_and(|c| inside_one(dir, c))
+            || cwd_real.as_deref().is_some_and(|c| inside_one(dir, c))
+    };
     std::env::split_paths(path).find_map(|dir| {
         if !dir.is_absolute() {
             return None;
         }
-        let inside = |d: &Path| {
-            cwd.is_some_and(|c| d.starts_with(c))
-                || cwd_real.as_deref().is_some_and(|c| d.starts_with(c))
-        };
         if inside(&dir) || fs::canonicalize(&dir).is_ok_and(|real| inside(&real)) {
             return None;
         }
@@ -374,6 +475,97 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
         }
         thread::sleep(step.min(deadline - now));
         step = (step * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// Everything git starts, so a timeout kills the whole tree, not only git: git leads its own
+/// process group on Unix, and sits in a job object on Windows (where Git for Windows'
+/// `cmd\git.exe` is a launcher for the real git). On Windows the job also kills whatever is left
+/// when the run ends.
+struct ProcessTree {
+    #[cfg(windows)]
+    job: Option<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+impl ProcessTree {
+    fn prepare(command: &mut Command) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(not(unix))]
+        let _ = command;
+    }
+
+    #[cfg(not(windows))]
+    fn attach(_child: &Child) -> ProcessTree {
+        ProcessTree {}
+    }
+
+    /// Puts the new process in a job that is killed when closed. A process git starts in the
+    /// moment before this call is not in the job (std can't start a process suspended); the run is
+    /// still bounded, since the pipe wait is.
+    #[cfg(windows)]
+    fn attach(child: &Child) -> ProcessTree {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: plain Win32 calls with a job handle this function owns (closed on failure, else
+        // by Drop) and the child's process handle, which is alive while `child` is.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return ProcessTree { job: None };
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                CloseHandle(job);
+                return ProcessTree { job: None };
+            }
+            ProcessTree { job: Some(job) }
+        }
+    }
+
+    /// Kills git and everything it started; falls back to git alone.
+    fn kill(&self, child: &mut Child) {
+        #[cfg(unix)]
+        {
+            // SAFETY: killpg only sends a signal. git leads its own group, and the group id stays
+            // taken while git or anything it started is alive.
+            if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } == 0 {
+                return;
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            // SAFETY: `job` is a live job handle owned by `self`.
+            if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job, 1) } != 0 {
+                return;
+            }
+        }
+        let _ = child.kill();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if let Some(job) = self.job {
+            // SAFETY: `job` is a live job handle owned by `self`, closed once here.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+        }
     }
 }
 
@@ -517,6 +709,16 @@ mod tests {
         assert_eq!(find_on_path(&path, Some(&project)), Some(outside));
         let only_inside = std::env::join_paths([project.clone()]).unwrap();
         assert_eq!(find_on_path(&only_inside, Some(&project)), None);
+    }
+
+    #[test]
+    fn find_from_a_filesystem_root_skips_only_the_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let tools = fake_git(&temp.path().join("tools"));
+        let root = temp.path().ancestors().last().unwrap();
+        assert!(root.parent().is_none(), "{root:?}");
+        let path = std::env::join_paths([root.to_path_buf(), temp.path().join("tools")]).unwrap();
+        assert_eq!(find_on_path(&path, Some(root)), Some(tools));
     }
 
     #[test]
