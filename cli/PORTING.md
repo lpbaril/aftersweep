@@ -61,8 +61,9 @@ Problem codes (`model::codes`):
 | `unreadable_folder` | scan level: a folder the scan looks in, or a candidate, could not be read (or a main checkout's change time couldn't be read completely); leftovers in it, if any, are not listed (Review Focus 4; *new*) |
 | `root_unusable` | scan level: a `--root` that doesn't exist, isn't a folder or can't be resolved (*new*) |
 | `tracked_in_build_output` | a folder named like build output that git's ignore rules ignore holds tracked files, so it is not regenerable (design rule 3; *new*) |
+| `nested_repository` | a verified orphan or a task folder that is not a clone holds a git repository below its top (a `.git` there, or a main checkout of the scan inside it): its commits, stashes and ignored files are unknown (R18b; *new*) |
 
-A scan-level problem (in `Scan.problems`, not on an item) is also made from a repository whose worktrees couldn't be listed and from build output git couldn't check; those keep the code of the underlying problem (`git_failed`, `git_too_old`, `git_unavailable`).
+A scan-level problem (in `Scan.problems`, not on an item) is also made from a repository whose worktrees couldn't be listed and from build output git couldn't check; those keep the code of the underlying problem (`git_failed`, `git_too_old`, `git_unavailable`). A folder a main checkout's `git worktree list` names, but that git can't be asked about from inside, is not listed and gives a scan-level `worktree_unverified` naming it.
 
 Differences from Swift, all in the safe direction or new:
 - No list is cut to 20 names: the same complete set is used for decisions and saving (design rule 2).
@@ -109,6 +110,9 @@ Differences from Swift, all in the safe direction or new:
 - `--root` folders are scanned like default roots (task folders directly in them, main checkouts within two levels); a root and every ancestor of a root are never candidates, and nothing inside a history folder is, whatever the roots. A root that doesn't resolve to a folder is `root_unusable`.
 - A folder that can't be read is a scan problem (`unreadable_folder`) and the scan goes on, instead of being skipped silently. A folder whose `.git` can't be examined is never taken for a task folder.
 - A task folder that is not a clone has no repository: like a verified orphan, `unpushed` `Some(0)`, `has_stash` `Some(false)`, `ignored_other` `Some([])`, and `dirty` lists every file (outside build output and tool caches). Swift listed none. One walk gives its size, change time and files.
+- R18b: when a verified orphan or such a task folder holds a git repository (a `.git` file or folder below its top, or a main checkout of the scan inside it), `unpushed`, `has_stash` and `ignored_other` are `None` with `nested_repository`, and `dirty` lists that `.git` once, as itself. Folders of build output and tool caches are not looked into for a `.git`, as their files aren't listed either.
+- A task folder or task clone with anything unreadable in it has an unknown age: it is listed with `modified` `None` (and `unreadable_entries`), unless what could be read already changed within the 7 days. A task folder whose bb marker can't be checked carries `unreadable_folder`.
+- A `--root` that is itself a main checkout is one of the repositories: its build output is checked, and folders directly in it are never task folders or task clones.
 - Sizes of task folders, task clones and build output are unknown (`None`, `unreadable_entries`) when anything in them can't be read; Swift counted what it could.
 - Build output is found by its exact name on disk (`Node_Modules` is not `node_modules`, even where the file system ignores case). It is checked with `check-ignore --no-index`, then `ls-files`: a folder the ignore rules ignore but that holds tracked files is listed with `tracked_in_build_output` (plain `check-ignore` calls such a folder not ignored, which would hide it).
 - A main checkout whose change time can't be read completely (anything in it unreadable) is never called idle: its build output is not listed and the scan has `unreadable_folder`.

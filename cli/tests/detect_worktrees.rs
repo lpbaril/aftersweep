@@ -182,6 +182,37 @@ fn orphan_folder_in_worktrees_dir_is_found() {
 }
 
 #[test]
+fn nested_repository_inside_an_orphan_makes_its_history_unknown() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let orphan = repo.join(".codex-worktrees/old");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("notes.txt"), "old\n").unwrap();
+    let nested = fake.repo("proj/.codex-worktrees/old/vendor/lib");
+    let found = finder(&[&repo]).classify(&orphan).expect("listed");
+    assert_eq!(found.kind, Kind::OrphanWorktree);
+    // R18b: the nested repository may hold commits and stashes nobody has elsewhere.
+    assert_eq!(found.unpushed, None);
+    assert_eq!(found.has_stash, None);
+    assert_eq!(found.ignored_other, None);
+    assert!(
+        found.has_problem("nested_repository"),
+        "{:?}",
+        found.problems
+    );
+    assert!(nested.join(".git").is_dir());
+    assert_eq!(
+        found.dirty,
+        Some(paths(&[
+            "notes.txt",
+            "vendor/lib/.git",
+            "vendor/lib/README.md"
+        ]))
+    );
+    assert_unknown_has_problem(&found);
+}
+
+#[test]
 fn orphan_git_file_naming_the_root_is_not_verified() {
     let fake = FakeHome::new();
     let repo = fake.repo("proj");

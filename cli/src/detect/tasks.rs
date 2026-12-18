@@ -2,13 +2,13 @@
 //! in `AgentLeftovers.swift`).
 
 use super::dirty::work_facts;
-use super::worktrees::{bb_marker, blank};
+use super::worktrees::{bb_marker, blank, record_files_without_repo};
 use super::{Context, Detector, is_rebuildable_name, older_than, record_size};
 use crate::model::{AgentTag, Kind, Leftover, Problem, codes};
 use crate::paths;
 use fancy_regex::Regex;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -44,8 +44,11 @@ pub(super) fn is_task_folder(path: &Path) -> io::Result<bool> {
 
 impl Detector {
     /// The task folder or task clone at `path`, or `None` when it changed within the last 7 days
-    /// (by the injected clock). A task folder has no repository, so every file in it (outside
-    /// build output and tool caches) is uncommitted work; a clone's facts come from git.
+    /// (by the injected clock). A task folder has no repository of its own, so every file in it
+    /// (outside build output and tool caches) is uncommitted work (unless a repository sits
+    /// inside it); a clone's facts come from git. When anything in it can't be read its age is
+    /// unknown: it is listed with `modified` `None`, unless what could be read already changed
+    /// within the 7 days.
     pub(super) fn task_item(&self, ctx: &Context, path: &Path, kind: Kind) -> Option<Leftover> {
         let (size, files) = if kind == Kind::TaskFolder {
             let (size, files) = paths::dir_size_and_files(path, &|name| {
@@ -55,37 +58,34 @@ impl Detector {
         } else {
             (paths::dir_size(path), None)
         };
-        let Some(modified) = size.newest else {
-            ctx.problems
-                .unreadable(path, &"its change time could not be read");
-            return None;
-        };
-        if !older_than(modified, self.clock.now(), TASK_IDLE) {
-            return None;
+        let complete = size.unreadable.is_empty();
+        match size.newest {
+            Some(newest) if !older_than(newest, self.clock.now(), TASK_IDLE) => return None,
+            None if complete => {
+                ctx.problems
+                    .unreadable(path, &"its change time could not be read");
+                return None;
+            }
+            _ => {}
         }
         let mut item = blank(path, kind);
-        item.modified = Some(modified);
+        item.modified = size.newest.filter(|_| complete);
         record_size(&mut item, &size);
-        if let Ok(true) = bb_marker(path) {
-            item.markers.push(AgentTag::Bb);
+        match bb_marker(path) {
+            Ok(true) => item.markers.push(AgentTag::Bb),
+            Ok(false) => {}
+            Err(e) => item.problems.push(Problem::new(
+                codes::UNREADABLE_FOLDER,
+                format!(
+                    "{} could not be listed ({e}); whether it has an agent marker is unknown",
+                    paths::display(path)
+                ),
+            )),
         }
         match files {
             Some(files) => {
-                item.unpushed = Some(0);
-                item.has_stash = Some(false);
-                item.ignored_other = Some(Vec::new());
-                if files.unreadable.is_empty() {
-                    item.dirty = Some(files.files);
-                } else if !item.has_problem(codes::UNREADABLE_ENTRIES) {
-                    item.problems.push(Problem::new(
-                        codes::UNREADABLE_ENTRIES,
-                        format!(
-                            "{} entries could not be read (first: {}); its files are unknown",
-                            files.unreadable.len(),
-                            paths::display(&path.join(&files.unreadable[0]))
-                        ),
-                    ));
-                }
+                let repos: Vec<PathBuf> = ctx.repos.iter().map(|(_, r)| r.clone()).collect();
+                record_files_without_repo(&mut item, files, &repos);
             }
             None => match ctx.finder.gate() {
                 Err(problem) => item.problems.push(problem),

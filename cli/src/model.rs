@@ -92,6 +92,10 @@ pub mod codes {
     /// A folder named like build output holds files git tracks (design rule 3): it is not
     /// regenerable.
     pub const TRACKED_IN_BUILD_OUTPUT: &str = "tracked_in_build_output";
+    /// A folder with no repository of its own (a verified orphan, a task folder that is not a
+    /// clone) holds a git repository below its top: that repository's commits, stashes and
+    /// ignored files are unknown (R18b).
+    pub const NESTED_REPOSITORY: &str = "nested_repository";
 }
 
 impl Problem {
@@ -119,6 +123,9 @@ pub enum InUse {
 /// `unpushed` is `Some(0)` and `has_stash` `Some(false)` by construction, `ignored_other` is
 /// `Some([])` (nothing is ignored without a repository), and `dirty` lists every file in them
 /// (outside folders named like build output or tool caches), since nothing tracks any of them.
+/// When a git repository sits inside one (a `.git` below its top, or a main checkout of the scan
+/// inside it), those three are `None` with `nested_repository`, and `dirty` lists that `.git`
+/// once, as itself, not what is in it (R18b).
 ///
 /// Regenerable output is ignored as a whole and holds no tracked file (else it has a problem):
 /// `unpushed` `Some(0)`, `has_stash` `Some(false)`, `dirty` and `ignored_other` `Some([])`.

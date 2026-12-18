@@ -59,7 +59,7 @@ impl Detector {
     pub fn scan_roots(&self) -> Vec<PathBuf> {
         let problems = Problems::default();
         let home = self.resolved_home(&problems);
-        roots::find_roots(&home, &self.extra_roots, &problems)
+        roots::find_roots(&home, &self.extra_roots, &problems).0
     }
 
     /// Every leftover under the scan roots, one group per main checkout plus one (`project:
@@ -111,11 +111,15 @@ impl Detector {
                 }
             }
         }
-        let mut groups: Vec<Group> = Vec::new();
+        let mut found = Vec::new();
         for path in &candidates.paths {
-            let Some(item) = self.classify_in(&ctx, path) else {
-                continue;
-            };
+            found.extend(self.classify_in(&ctx, path));
+        }
+        for problem in ctx.finder.problems() {
+            ctx.problems.add(problem);
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        for item in found {
             let total = item.size.unwrap_or(0);
             let same_project = |g: &&mut Group| match (&g.project, &item.project) {
                 (None, None) => true,
@@ -181,10 +185,22 @@ impl Detector {
     fn context(&self) -> Context {
         let problems = Problems::default();
         let home = self.resolved_home(&problems);
-        let roots = roots::find_roots(&home, &self.extra_roots, &problems);
+        let (roots, defaults) = roots::find_roots(&home, &self.extra_roots, &problems);
         let mut repos: Vec<(Identity, PathBuf)> = Vec::new();
-        for root in &roots {
-            for repo in roots::repos_under(root, *root == home, &problems) {
+        for (index, root) in roots.iter().enumerate() {
+            // An extra root that is a main checkout itself is one of the repositories too.
+            let own = match git_marker(root) {
+                Ok(GitMarker::Folder) if index >= defaults => Some(root.clone()),
+                Ok(_) => None,
+                Err(e) => {
+                    problems.unreadable(root, &e);
+                    None
+                }
+            };
+            for repo in own
+                .into_iter()
+                .chain(roots::repos_under(root, *root == home, &problems))
+            {
                 match Identity::of(&repo) {
                     Ok(id) if repos.iter().any(|(known, _)| *known == id) => {}
                     Ok(id) => repos.push((id, repo)),
@@ -250,6 +266,11 @@ impl Detector {
             return None;
         }
         let parent_is_root = parent_id.is_some_and(|id| ctx.root_ids.contains(&id));
+        let parent_repo = ctx
+            .repos
+            .iter()
+            .find(|(id, _)| Some(*id) == parent_id)
+            .map(|(_, repo)| repo);
         let task_kind = |kind: Kind| -> Option<Leftover> {
             match is_task_folder(path) {
                 Ok(true) => self.task_item(ctx, path, kind),
@@ -262,17 +283,14 @@ impl Detector {
         };
         let mut item = match git_marker(path) {
             // A checkout of its own: only ever a task clone.
-            Ok(GitMarker::Folder) if parent_is_root => task_kind(Kind::TaskClone),
+            Ok(GitMarker::Folder) if parent_is_root && parent_repo.is_none() => {
+                task_kind(Kind::TaskClone)
+            }
             Ok(GitMarker::Folder) => None,
             // A linked worktree, an orphan, or nothing: never a task folder.
             Ok(GitMarker::File) => ctx.finder.classify(path),
             Ok(GitMarker::Missing) => ctx.finder.classify(path).or_else(|| {
-                let repo = ctx
-                    .repos
-                    .iter()
-                    .find(|(id, _)| Some(*id) == parent_id)
-                    .map(|(_, repo)| repo);
-                if let Some(repo) = repo {
+                if let Some(repo) = parent_repo {
                     return self.regenerable_item(ctx, path, repo);
                 }
                 if !parent_is_root || name.as_encoded_bytes().starts_with(b".") {

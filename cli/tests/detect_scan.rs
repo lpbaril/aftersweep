@@ -36,12 +36,22 @@ fn detector_with(
     extra_roots: Vec<PathBuf>,
     clouds: Vec<CloudRoot>,
 ) -> Detector {
+    detector_full(fake, days, extra_roots, clouds, git())
+}
+
+fn detector_full(
+    fake: &FakeHome,
+    days: u64,
+    extra_roots: Vec<PathBuf>,
+    clouds: Vec<CloudRoot>,
+    git: Git,
+) -> Detector {
     let now = SystemTime::now() + Duration::from_secs(days * DAY);
     let location = LocationEnv::new(clouds, false, &fake.home());
     Detector::new(
         fake.home(),
         extra_roots,
-        git(),
+        git,
         Box::new(FixedClock(now)),
         location,
     )
@@ -474,6 +484,8 @@ fn task_folder_with_an_unreadable_entry_has_unknown_size_and_files() {
     drop(guard);
     assert_eq!(found.size, None);
     assert_eq!(found.dirty, None);
+    // Its age is unknown too: the newest time seen is only of what could be read.
+    assert_eq!(found.modified, None);
     assert!(found.has_problem(codes::UNREADABLE_ENTRIES), "{found:#?}");
 }
 
@@ -515,4 +527,138 @@ fn large_regenerable_folder_size_is_reported() {
         "{:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn clone_inside_a_task_folder_makes_its_history_unknown() {
+    let fake = FakeHome::new();
+    let task = dir(&fake.home().join("tkt155-w20261208-d25"));
+    fs::write(task.join("notes.txt"), "notes\n").unwrap();
+    fake.repo("tkt155-w20261208-d25/sub");
+    let found = detector(&fake, 8).classify(&task).expect("listed");
+    assert_eq!(found.kind, Kind::TaskFolder);
+    // R18b: the clone may hold commits and stashes nobody has elsewhere.
+    assert_eq!(found.unpushed, None);
+    assert_eq!(found.has_stash, None);
+    assert_eq!(found.ignored_other, None);
+    let problem = found
+        .problems
+        .iter()
+        .find(|p| p.code == codes::NESTED_REPOSITORY)
+        .unwrap_or_else(|| panic!("{found:#?}"));
+    assert!(
+        problem
+            .text
+            .contains(&paths::display(&found.path.join("sub"))),
+        "{problem:?}"
+    );
+    // The clone's `.git` is one entry, not its internals.
+    assert_eq!(
+        found.dirty,
+        Some(vec![
+            PathBuf::from("notes.txt"),
+            PathBuf::from("sub/.git"),
+            PathBuf::from("sub/README.md"),
+        ])
+    );
+}
+
+#[test]
+fn extra_root_that_is_a_main_checkout_is_a_repository() {
+    let fake = FakeHome::new();
+    let repo = dir(&fake.root().join("work/proj"));
+    fake.git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    add_commit(&fake, "README.md", &repo);
+    let modules = dir(&repo.join("node_modules"));
+    let task_named = dir(&repo.join("tkt155-w20261208-d25"));
+    fs::write(task_named.join("notes.txt"), "notes\n").unwrap();
+    let d = detector_with(&fake, 40, vec![repo.clone()], Vec::new());
+    let scan = d.scan();
+    let found = items(&scan);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].kind, Kind::Regenerable);
+    assert!(same(&found[0].path, &modules));
+    assert!(same(found[0].project.as_ref().unwrap(), &repo));
+    // Inside a checkout, a task-named folder is part of the project, not an agent's task folder.
+    assert!(d.classify(&task_named).is_none());
+    assert!(d.classify(&repo).is_none());
+}
+
+#[test]
+fn listed_worktree_git_cannot_inspect_is_a_scan_problem() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "proj-side", Some("side"));
+    // Its `.git` no longer leads to the repository, but the repository still lists it.
+    fs::write(wt.join(".git"), "gitdir: /nonexistent/gitdir\n").unwrap();
+    let scan = detector(&fake, 8).scan();
+    assert!(find(&scan, &wt).is_none());
+    let shown = paths::display(&paths::resolve(&wt).unwrap());
+    assert!(
+        scan.problems
+            .iter()
+            .any(|p| p.code == codes::WORKTREE_UNVERIFIED && p.text.contains(&shown)),
+        "{:#?}",
+        scan.problems
+    );
+}
+
+/// A git that fails `check-ignore` and runs everything else with the real one.
+#[cfg(unix)]
+fn git_failing_check_ignore(fake: &FakeHome) -> Git {
+    use std::os::unix::fs::PermissionsExt;
+    let real = git().executable().to_path_buf();
+    let script = dir(&fake.root().join("fake-git")).join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = check-ignore ]; then\n    \
+             echo 'fatal: check-ignore refused' >&2\n    exit 128\n  fi\ndone\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    Git::at(&script, Duration::from_secs(60)).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn check_ignore_failure_is_a_scan_problem() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    let modules = dir(&repo.join("node_modules"));
+    let d = detector_full(
+        &fake,
+        31,
+        Vec::new(),
+        Vec::new(),
+        git_failing_check_ignore(&fake),
+    );
+    let scan = d.scan();
+    assert!(scan.groups.is_empty(), "{:#?}", scan.groups);
+    let shown = paths::display(&paths::resolve(&modules).unwrap());
+    assert!(
+        scan.problems
+            .iter()
+            .any(|p| p.code == codes::GIT_FAILED && p.text.contains(&shown)),
+        "{:#?}",
+        scan.problems
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn app_data_is_a_standard_home_folder() {
+    let fake = FakeHome::new();
+    fake.repo("AppData/proj");
+    let app_data = fake.home().join("AppData");
+    let d = detector(&fake, 40);
+    assert!(!d.scan_roots().iter().any(|r| same(r, &app_data)));
+    // With an agent marker it would be a task folder anywhere else in the home folder.
+    fs::write(app_data.join(".bb-env-setup.sh"), "echo\n").unwrap();
+    assert!(d.classify(&app_data).is_none());
+    assert!(find(&d.scan(), &app_data).is_none());
 }

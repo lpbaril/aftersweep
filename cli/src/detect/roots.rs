@@ -161,8 +161,13 @@ pub(super) fn repos_under(folder: &Path, at_home: bool, problems: &Problems) -> 
 /// The scan roots: `home`, then each top-level home folder (not a standard one) that holds a main
 /// checkout within two levels, then `extra` (`--root`). A checkout, a task-named folder or a
 /// folder with an agent marker is never a default root. An extra root must resolve to a folder;
-/// one that doesn't is a problem. Roots are listed once each.
-pub(super) fn find_roots(home: &Path, extra: &[PathBuf], problems: &Problems) -> Vec<PathBuf> {
+/// one that doesn't is a problem. Roots are listed once each; the second value is how many of
+/// them are default roots (the rest are extra roots).
+pub(super) fn find_roots(
+    home: &Path,
+    extra: &[PathBuf],
+    problems: &Problems,
+) -> (Vec<PathBuf>, usize) {
     let mut roots = vec![home.to_path_buf()];
     for child in visible_children(home, problems) {
         if child.file_name().is_some_and(is_standard_home_folder) {
@@ -188,6 +193,7 @@ pub(super) fn find_roots(home: &Path, extra: &[PathBuf], problems: &Problems) ->
             roots.push(child);
         }
     }
+    let defaults = roots.len();
     let mut ids: Vec<Identity> = roots.iter().flat_map(|r| Identity::of(r).ok()).collect();
     for root in extra {
         let unusable = |why: String| {
@@ -223,5 +229,5 @@ pub(super) fn find_roots(home: &Path, extra: &[PathBuf], problems: &Problems) ->
             Err(e) => unusable(e.to_string()),
         }
     }
-    roots
+    (roots, defaults)
 }

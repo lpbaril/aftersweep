@@ -150,6 +150,7 @@ pub struct WorktreeFinder {
     repos: Vec<PathBuf>,
     gate: OnceLock<Result<(), Problem>>,
     lists: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, Problem>>>,
+    noted: Mutex<Vec<Problem>>,
 }
 
 impl WorktreeFinder {
@@ -160,7 +161,14 @@ impl WorktreeFinder {
             repos,
             gate: OnceLock::new(),
             lists: Mutex::new(HashMap::new()),
+            noted: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Scan-level problems met while classifying: folders git lists as worktrees of a repo but
+    /// that could not be inspected, so they are not listed.
+    pub fn problems(&self) -> Vec<Problem> {
+        self.noted.lock().unwrap().clone()
     }
 
     /// [`git_gate`], asked once: whether git may be asked anything during this scan.
@@ -211,7 +219,15 @@ impl WorktreeFinder {
                         }
                         inspect_listed(&self.git, path, inside)
                     }
-                    _ => self.orphan_item(path, Some(inside.is_ok()))?,
+                    _ => match self.orphan_item(path, Some(inside.is_ok())) {
+                        Some(item) => item,
+                        None => {
+                            if let Err(why) = &inside {
+                                self.note_uninspectable(path, why);
+                            }
+                            return None;
+                        }
+                    },
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.orphan_item(path, None)?,
@@ -225,6 +241,31 @@ impl WorktreeFinder {
             item.problems.push(problem);
         }
         Some(item)
+    }
+
+    /// When a repo's own worktree list names `path`, but git can't be asked from inside it: a
+    /// scan problem, so the folder isn't silently left out. A folder no list names stays nothing.
+    fn note_uninspectable(&self, path: &Path, why: &Problem) {
+        let Some(repo) = self.repos.iter().find(|repo| {
+            self.worktrees_of(repo)
+                .is_ok_and(|all| all.iter().skip(1).any(|e| same(&e.path, path)))
+        }) else {
+            return;
+        };
+        let problem = Problem::new(
+            codes::WORKTREE_UNVERIFIED,
+            format!(
+                "{} is listed by git as a worktree of {}, but git could not be asked about it \
+                 from inside ({}); it is not listed; ask the user",
+                paths::display(path),
+                paths::display(repo),
+                why.text
+            ),
+        );
+        let mut noted = self.noted.lock().unwrap();
+        if !noted.contains(&problem) {
+            noted.push(problem);
+        }
     }
 
     /// True when git's list (read from inside `path`) has a main checkout among the repos and
@@ -271,35 +312,100 @@ impl WorktreeFinder {
                     item.problems.push(problem);
                 }
                 None => {
-                    // R17: a verified orphan has no repository: no commits or stashes of its own,
-                    // nothing ignored, and every file in it is uncommitted work, except inside
-                    // folders of known build output or tool caches.
-                    item.unpushed = Some(0);
-                    item.ignored_other = Some(Vec::new());
-                    item.has_stash = Some(false);
                     // One walk gives both the size and the files.
                     let (size, files) = paths::dir_size_and_files(path, &|name| {
                         is_rebuildable_name(name.as_encoded_bytes())
                     });
                     measured(&mut item, size);
-                    if files.unreadable.is_empty() {
-                        item.dirty = Some(files.files);
-                    } else if !item.has_problem(codes::UNREADABLE_ENTRIES) {
-                        item.problems.push(Problem::new(
-                            codes::UNREADABLE_ENTRIES,
-                            format!(
-                                "{} entries could not be read (first: {}); its files are unknown",
-                                files.unreadable.len(),
-                                paths::display(&path.join(&files.unreadable[0]))
-                            ),
-                        ));
-                    }
+                    record_files_without_repo(&mut item, files, &self.repos);
                 }
             }
             return Some(item);
         }
         None
     }
+}
+
+/// R17 and R18b: the facts of a folder with no repository of its own (a verified orphan, a task
+/// folder that is not a clone), from the files one walk listed. Nothing tracks those files, so
+/// every one is uncommitted work, and there are no commits, stashes or ignored files of its own,
+/// unless a git repository sits inside it: a `.git` below its top (listed once, as itself, in
+/// `dirty`), or one of `repos` inside it. Then its commits, stashes and ignored files are unknown.
+/// Build output and tool caches are not looked into (their files aren't listed).
+pub(crate) fn record_files_without_repo(
+    item: &mut Leftover,
+    files: paths::FileList,
+    repos: &[PathBuf],
+) {
+    let (listed, mut nested) = fold_nested_git(files.files);
+    nested.extend(
+        repos
+            .iter()
+            .filter_map(|repo| repo.strip_prefix(&item.path).ok())
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+    );
+    nested.sort();
+    nested.dedup();
+    match nested.first() {
+        None => {
+            item.unpushed = Some(0);
+            item.has_stash = Some(false);
+            item.ignored_other = Some(Vec::new());
+        }
+        Some(first) => {
+            let more = match nested.len() - 1 {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            item.problems.push(Problem::new(
+                codes::NESTED_REPOSITORY,
+                format!(
+                    "a git repository is inside this folder ({}{more}); its commits, stashes and \
+                     ignored files are unknown; ask the user",
+                    paths::display(&item.path.join(first))
+                ),
+            ));
+        }
+    }
+    if files.unreadable.is_empty() {
+        item.dirty = Some(listed);
+    } else if !item.has_problem(codes::UNREADABLE_ENTRIES) {
+        item.problems.push(Problem::new(
+            codes::UNREADABLE_ENTRIES,
+            format!(
+                "{} entries could not be read (first: {}); its files are unknown",
+                files.unreadable.len(),
+                paths::display(&item.path.join(&files.unreadable[0]))
+            ),
+        ));
+    }
+}
+
+/// Files with every `.git` below the top folded into that `.git` itself, and the folders (relative)
+/// that hold such a `.git`. A top-level `.git` is left as it is.
+fn fold_nested_git(files: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut listed = Vec::with_capacity(files.len());
+    let mut nested = Vec::new();
+    for file in files {
+        let parts: Vec<Component> = file.components().collect();
+        let at = parts.iter().skip(1).position(|c| {
+            c.as_os_str()
+                .as_encoded_bytes()
+                .eq_ignore_ascii_case(b".git")
+        });
+        match at {
+            Some(i) => {
+                let i = i + 1;
+                nested.push(parts[..i].iter().collect());
+                listed.push(parts[..=i].iter().collect());
+            }
+            None => listed.push(file),
+        }
+    }
+    listed.sort();
+    listed.dedup();
+    (listed, nested)
 }
 
 fn unverified() -> Problem {
