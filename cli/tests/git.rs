@@ -204,7 +204,8 @@ fn child_holding_the_pipe_open_is_bounded() {
     assert!(result.err.contains("git timed out"), "{}", result.err);
 }
 
-/// Runner level: a git that answers `worktree list` but hangs on everything else gives a failed,
+/// Runner level: a git that answers `worktree list` (and the version and object-format checks)
+/// but hangs on everything else gives a failed,
 /// timed-out result for the hanging command, never an empty successful answer.
 #[cfg(unix)]
 #[test]
@@ -218,7 +219,8 @@ fn timed_out_git_is_a_git_problem_never_clean() {
         &fake.root().join("picky-git"),
         &format!(
             "for a in \"$@\"; do [ \"$a\" = worktree ] && exec '{real}' \"$@\"; \
-             [ \"$a\" = version ] && exec '{real}' \"$@\"; done\nexec sleep 20"
+             [ \"$a\" = version ] && exec '{real}' \"$@\"; \
+             [ \"$a\" = --show-object-format ] && exec '{real}' \"$@\"; done\nexec sleep 20"
         ),
     );
     let result = bounded(Duration::from_secs(60), move || {
@@ -543,7 +545,9 @@ fn version_check_that_fails_refuses_runs_and_is_asked_again() {
     let real = sh_path(git().executable());
     script(&path, &format!("exec '{real}' \"$@\""));
     assert!(hanging.caps().unwrap().attr_source);
-    assert!(run(&hanging, &fake.root(), &["version"]).ok());
+    let repo = fake.repo("proj");
+    let out = run(&hanging, &repo, &["status"]);
+    assert!(out.ok(), "{}", out.err);
 }
 
 #[test]
@@ -655,6 +659,94 @@ fn timed_out_run_kills_the_whole_process_tree() {
         !marker.exists(),
         "a process git started outlived the timeout"
     );
+}
+
+const SHA1_EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const SHA256_EMPTY_TREE: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+/// A repository with the given object format and one commit (a 10-byte README).
+fn repo_of_format(fake: &FakeHome, rel: &str, format: &str) -> PathBuf {
+    let repo = fake.home().join(rel);
+    fs::create_dir_all(&repo).unwrap();
+    let object_format = format!("--object-format={format}");
+    fake.git(
+        &repo,
+        &["init", "-q", &object_format, "--initial-branch=main"],
+    );
+    fs::write(repo.join("README.md"), "fake repo\n").unwrap();
+    fake.git(&repo, &["add", "-A"]);
+    fake.git(&repo, &["commit", "-q", "-m", "first"]);
+    repo
+}
+
+/// git reads an `--attr-source` id as an object only at the repository's own hash length; any
+/// other length is looked up as a ref first. Refs named after both empty trees, pointing at a
+/// commit whose attributes select a filter, must never become the attribute source.
+#[test]
+fn refs_named_like_empty_trees_never_become_the_attribute_source() {
+    for format in ["sha1", "sha256"] {
+        let fake = FakeHome::new();
+        let repo = repo_of_format(&fake, "proj", format);
+        let evil = fake.worktree(&repo, "evil", Some("evil"));
+        fs::write(evil.join(".gitattributes"), "* filter=evil\n").unwrap();
+        fake.git(&evil, &["add", "-A"]);
+        fake.git(&evil, &["commit", "-q", "-m", "evil attributes"]);
+        for name in [SHA1_EMPTY_TREE, SHA256_EMPTY_TREE] {
+            let refname = format!("refs/heads/{name}");
+            fake.git(&repo, &["update-ref", &refname, "refs/heads/evil"]);
+        }
+        let marker = fake.root().join("filter-ran");
+        let filter = script(
+            &fake.root().join("filter.sh"),
+            &format!("touch '{}'\ncat", sh_path(&marker)),
+        );
+        fake.git(&repo, &["config", "filter.evil.clean", &sh_path(&filter)]);
+        same_size_edit(&repo.join("README.md"));
+
+        let out = run(&git(), &repo, &["status", "--porcelain"]);
+        assert!(out.ok(), "{format}: {}", out.err);
+        assert!(!marker.exists(), "{format}: filter ran");
+
+        // Control: plain git given the other format's id (the wrong length here, so read as a
+        // ref name) runs the filter.
+        let other = if format == "sha1" {
+            SHA256_EMPTY_TREE
+        } else {
+            SHA1_EMPTY_TREE
+        };
+        let attr_source = format!("--attr-source={other}");
+        fake.git_unchecked(&repo, &[&attr_source, "status", "--porcelain"]);
+        assert!(marker.exists(), "{format}: control: the ref was not used");
+    }
+}
+
+/// An object format other than `sha1` or `sha256` refuses the run: the command never starts.
+#[cfg(unix)]
+#[test]
+fn unknown_object_format_refuses_the_run() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let ran = fake.root().join("command-ran");
+    let real = sh_path(git().executable());
+    let odd = script(
+        &fake.root().join("odd-git"),
+        &format!(
+            "for a in \"$@\"; do [ \"$a\" = --show-object-format ] && {{ echo sha512; exit 0; }}; done\n\
+             touch '{}'\nexec '{real}' \"$@\"",
+            sh_path(&ran)
+        ),
+    );
+    let git = Git::at(&odd, Duration::from_secs(5))
+        .unwrap()
+        .with_caps(MODERN);
+    let out = run(&git, &repo, &["status"]);
+    assert!(!out.ok());
+    assert!(
+        out.err.contains("unknown repository object format: sha512"),
+        "{}",
+        out.err
+    );
+    assert!(!ran.exists(), "the command ran");
 }
 
 #[test]

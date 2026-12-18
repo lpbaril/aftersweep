@@ -206,24 +206,43 @@ impl Git {
     /// Runs git in `dir` with the fixed options and a clean environment. Fails closed: when this
     /// git has no `--attr-source` (older than 2.40) or its version check failed, nothing is run and
     /// the result is failed, with [`TOO_OLD`] or "git did not answer the version check" in `err`.
+    /// The repository's object format is checked first (see `empty_tree`); if it can't be read, or
+    /// is neither SHA-1 nor SHA-256, the command is not run either.
     /// After the timeout git and everything it started are killed and the result is failed and
     /// `timed_out`, with "git timed out" in `err`.
     pub fn run(&self, args: &[&OsStr], dir: &Path) -> GitOutput {
         match self.caps() {
             Err(e) => GitOutput::refused(&e.to_string()),
             Ok(caps) if !caps.attr_source => GitOutput::refused(TOO_OLD),
-            Ok(_) => {
-                let first = self.launch(Some(EMPTY_TREE_SHA1), args, dir);
-                // A SHA-256 repository has its own empty tree; it rejects the SHA-1 one.
-                if first.status == Some(128)
-                    && (first.err.contains("--attr-source")
-                        || first.err.contains("GIT_ATTR_SOURCE"))
-                {
-                    self.launch(Some(EMPTY_TREE_SHA256), args, dir)
-                } else {
-                    first
-                }
-            }
+            Ok(_) => match self.empty_tree(args, dir) {
+                Ok(tree) => self.launch(Some(tree), args, dir),
+                Err(failed) => failed,
+            },
+        }
+    }
+
+    /// The full-length empty tree id for the repository `args` and `dir` select. git reads an
+    /// `--attr-source` value as an object id only at the repository's full hash length; anything
+    /// shorter is looked up as a ref first, which the repository controls (a branch named like
+    /// the other format's empty tree would become the attribute source). So the object format is
+    /// asked first, without `--attr-source` (`rev-parse` reads no attributes), and anything but
+    /// `sha1` or `sha256`, or any failure, refuses the run. Not cached: each run asks again.
+    fn empty_tree(&self, args: &[&OsStr], dir: &Path) -> Result<&'static str, GitOutput> {
+        let mut probe = repo_options(args);
+        probe.extend([OsStr::new("rev-parse"), OsStr::new("--show-object-format")]);
+        let mut out = self.launch(None, &probe, dir);
+        if !out.ok() {
+            out.err = format!("could not read the repository's object format\n{}", out.err);
+            out.out.clear();
+            return Err(out);
+        }
+        match out.out.trim_ascii() {
+            b"sha1" => Ok(EMPTY_TREE_SHA1),
+            b"sha256" => Ok(EMPTY_TREE_SHA256),
+            other => Err(GitOutput::refused(&format!(
+                "unknown repository object format: {}",
+                String::from_utf8_lossy(other)
+            ))),
         }
     }
 
@@ -332,8 +351,10 @@ impl Git {
         let out = Drain::start(child.stdout.take());
         let err = Drain::start(child.stderr.take());
         let deadline = Instant::now() + self.timeout;
-        let exited = match wait_until(&mut child, deadline) {
-            Some(status) => {
+        // git is not reaped until the end, so while it is a zombie its pid and process group id
+        // stay taken and killing the group can't reach an unrelated process.
+        let drained = match wait_until(&mut child, deadline) {
+            Waited::Exited => {
                 // It exited, but a process it started may still hold the pipes open: that counts
                 // as a timeout too.
                 let pipes = deadline.max(Instant::now() + Duration::from_secs(1));
@@ -341,24 +362,39 @@ impl Git {
                 if !drained {
                     tree.kill(&mut child);
                 }
-                drained.then_some(status)
+                drained
             }
-            None => {
+            Waited::Running => {
                 tree.kill(&mut child);
                 let _ = wait_until(&mut child, Instant::now() + Duration::from_secs(5));
                 let pipes = Instant::now() + Duration::from_secs(1);
                 out.wait_until(pipes);
                 err.wait_until(pipes);
-                None
+                false
+            }
+            Waited::Unknown => {
+                // Can't tell whether git was reaped: kill only git, never its group.
+                let _ = child.kill();
+                let pipes = Instant::now() + Duration::from_secs(1);
+                out.wait_until(pipes);
+                err.wait_until(pipes);
+                false
             }
         };
+        // Reap it now, unless it is still running (it can't be waited for without blocking).
+        let reaped = match wait_until(&mut child, Instant::now()) {
+            Waited::Exited => child.wait().ok(),
+            Waited::Running | Waited::Unknown => None,
+        };
+        let exited = if drained { reaped } else { None };
         let mut result = GitOutput {
             status: exited.and_then(|s| s.code()),
             out: out.collected(),
             err: String::from_utf8_lossy(&err.collected()).into_owned(),
-            timed_out: exited.is_none(),
+            timed_out: !drained,
         };
         match exited {
+            None if drained => result.err.push_str("git's exit status could not be read\n"),
             None => {
                 let secs = self.timeout.as_secs_f64();
                 result
@@ -375,6 +411,34 @@ impl Git {
         }
         result
     }
+}
+
+/// The global options at the start of `args` (`-C`, `--git-dir`, `-c` and the like, with their
+/// values): they choose the repository, so the object-format check must see them too.
+fn repo_options<'a>(args: &[&'a OsStr]) -> Vec<&'a OsStr> {
+    const WITH_VALUE: [&str; 6] = [
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--config-env",
+    ];
+    let mut options = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if !arg.as_encoded_bytes().starts_with(b"-") {
+            break;
+        }
+        options.push(*arg);
+        if WITH_VALUE.iter().any(|o| OsStr::new(o) == *arg) {
+            match rest.next() {
+                Some(value) => options.push(*value),
+                None => break,
+            }
+        }
+    }
+    options
 }
 
 /// The signal that ended the process, if one did.
@@ -460,28 +524,69 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Waits for `child` to exit until `deadline`; `None` if it is still running (or can't be asked).
-fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+enum Waited {
+    Exited,
+    Running,
+    /// The system could not say (which on Unix could mean it was already reaped).
+    Unknown,
+}
+
+/// Waits for `child` to exit until `deadline`, without reaping it.
+fn wait_until(child: &mut Child, deadline: Instant) -> Waited {
     let mut step = Duration::from_millis(1);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => {}
-            Err(_) => return None,
+        match has_exited(child) {
+            Ok(true) => return Waited::Exited,
+            Ok(false) => {}
+            Err(_) => return Waited::Unknown,
         }
         let now = Instant::now();
         if now >= deadline {
-            return None;
+            return Waited::Running;
         }
         thread::sleep(step.min(deadline - now));
         step = (step * 2).min(Duration::from_millis(50));
     }
 }
 
+/// Unix: `waitid` with `WNOWAIT` sees the exit but leaves the zombie, so its pid and group id
+/// can't be reused before `Child::wait` reaps it.
+#[cfg(unix)]
+fn has_exited(child: &mut Child) -> io::Result<bool> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid value; waitid only writes into it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain system call on our own unreaped child, with a valid out pointer.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if r == 0 {
+            // With WNOHANG and nothing to report, the zeroed siginfo stays zero.
+            return Ok(info.si_signo == libc::SIGCHLD);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Windows: `child` holds the process handle, so the process can't be confused with another.
+#[cfg(not(unix))]
+fn has_exited(child: &mut Child) -> io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
+}
+
 /// Everything git starts, so a timeout kills the whole tree, not only git: git leads its own
 /// process group on Unix, and sits in a job object on Windows (where Git for Windows'
 /// `cmd\git.exe` is a launcher for the real git). On Windows the job also kills whatever is left
-/// when the run ends.
+/// when the run ends. Not covered on Unix: a descendant that called `setsid` (or otherwise left
+/// git's process group).
 struct ProcessTree {
     #[cfg(windows)]
     job: Option<windows_sys::Win32::Foundation::HANDLE>,
@@ -542,8 +647,8 @@ impl ProcessTree {
     fn kill(&self, child: &mut Child) {
         #[cfg(unix)]
         {
-            // SAFETY: killpg only sends a signal. git leads its own group, and the group id stays
-            // taken while git or anything it started is alive.
+            // SAFETY: killpg only sends a signal. git leads its own group and is never reaped before
+            // this call, so the group id is still taken by git (alive or a zombie).
             if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } == 0 {
                 return;
             }
