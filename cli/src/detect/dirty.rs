@@ -562,6 +562,17 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
     let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
         return Err(unreadable(&out));
     };
+    // With the extension on, git reads `<git folder>/config.worktree` and fails when that file is
+    // missing, which means no entries. Any other failure is not "none".
+    if worktree_config && !worktree.ok() {
+        let missing = matches!(
+            std::fs::symlink_metadata(git_dir.join("config.worktree")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        if !missing {
+            return Err(unreadable(&worktree));
+        }
+    }
     let ref_storage = ref_storage(git, dir, &common_dir, common_storage.as_deref());
     Ok(RepoInfo {
         git_dir,
@@ -596,27 +607,42 @@ fn ref_storage(
             ));
         }
     };
+    // With the folder there, git isn't asked.
+    let answer = (!has_folder).then(|| run(git, dir, &["rev-parse", "--show-ref-format"]));
+    ref_store_from(has_folder, answer.as_ref(), common_storage)
+}
+
+/// The decision of [`ref_storage`], from what was read: whether `<common>/reftable` exists, what
+/// `rev-parse --show-ref-format` did (not run when the folder exists), and
+/// `extensions.refStorage` in the shared config, lowercased. A run that timed out, could not
+/// start or exited non-zero, and an answer that is neither format, are unknown.
+fn ref_store_from(
+    has_folder: bool,
+    answer: Option<&GitOutput>,
+    common_storage: Option<&str>,
+) -> Result<bool, String> {
     if has_folder {
         return Ok(true);
     }
-    let out = run(git, dir, &["rev-parse", "--show-ref-format"]);
-    if out.timed_out {
-        return Err(git_failed("rev-parse --show-ref-format", &out).text);
+    let Some(out) = answer else {
+        return Err("git was not asked for the ref format".to_owned());
+    };
+    if !out.ok() {
+        return Err(git_failed("rev-parse --show-ref-format", out).text);
     }
-    // A git too old for the option echoes it back, as rev-parse does with flags it doesn't know.
-    if out.ok() && out.out.trim_ascii() != b"--show-ref-format" {
-        return match out.out.trim_ascii() {
-            b"reftable" => Ok(true),
-            b"files" => Ok(false),
-            other => Err(format!(
-                "git names the format {}",
-                String::from_utf8_lossy(other)
-            )),
-        };
-    }
-    match common_storage {
-        None | Some("files") => Ok(false),
-        Some(other) => Err(format!("extensions.refStorage = {other}")),
+    match out.out.trim_ascii() {
+        b"reftable" => Ok(true),
+        b"files" => Ok(false),
+        // A git too old for the option echoes it back, as rev-parse does with flags it doesn't
+        // know.
+        b"--show-ref-format" => match common_storage {
+            None | Some("files") => Ok(false),
+            Some(other) => Err(format!("extensions.refStorage = {other}")),
+        },
+        other => Err(format!(
+            "git names the format {}",
+            String::from_utf8_lossy(other)
+        )),
     }
 }
 
@@ -1076,5 +1102,75 @@ fn is_standard_tool_cache_ignore(path: &[u8], root: &Path) -> bool {
     match read_small_file(&root.join(path_from_git(path)), limit) {
         Ok(data) => normalise_crlf(&data) == expected.as_bytes(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(status: Option<i32>, out: &str, timed_out: bool) -> GitOutput {
+        GitOutput {
+            status,
+            out: out.as_bytes().to_vec(),
+            err: String::new(),
+            timed_out,
+        }
+    }
+
+    #[test]
+    fn ref_store_is_decided_from_folder_git_and_shared_config() {
+        let said = |text: &str| answer(Some(0), text, false);
+        let echo = said("--show-ref-format\n");
+
+        // The folder wins, whatever else is known (git isn't asked then).
+        assert_eq!(ref_store_from(true, None, None), Ok(true));
+        assert_eq!(ref_store_from(true, None, Some("files")), Ok(true));
+        assert_eq!(ref_store_from(true, Some(&said("files\n")), None), Ok(true));
+
+        // Git's own answer.
+        assert_eq!(
+            ref_store_from(false, Some(&said("reftable\n")), None),
+            Ok(true)
+        );
+        assert_eq!(
+            ref_store_from(false, Some(&said("files\n")), None),
+            Ok(false)
+        );
+        assert_eq!(
+            ref_store_from(false, Some(&said("files\n")), Some("reftable")),
+            Ok(false)
+        );
+
+        // A git too old to say: files only when the shared config names files or nothing.
+        assert_eq!(ref_store_from(false, Some(&echo), None), Ok(false));
+        assert_eq!(ref_store_from(false, Some(&echo), Some("files")), Ok(false));
+        assert!(ref_store_from(false, Some(&echo), Some("reftable")).is_err());
+        assert!(ref_store_from(false, Some(&echo), Some("")).is_err());
+
+        // Unknown is never files: a failed run, whatever it printed, and an odd answer.
+        let failures = [
+            answer(Some(128), "", false),
+            answer(Some(1), "files\n", false),
+            answer(Some(129), "--show-ref-format\n", false),
+            answer(None, "", false),
+            answer(None, "", true),
+            answer(Some(0), "files\n", true),
+        ];
+        for failed in &failures {
+            for config in [None, Some("files")] {
+                assert!(
+                    ref_store_from(false, Some(failed), config).is_err(),
+                    "{failed:?} {config:?}"
+                );
+            }
+        }
+        for odd in ["", "\n", "tables-of-the-future\n", "files\nreftable\n"] {
+            assert!(
+                ref_store_from(false, Some(&said(odd)), None).is_err(),
+                "{odd:?}"
+            );
+        }
+        assert!(ref_store_from(false, None, None).is_err());
     }
 }

@@ -737,6 +737,29 @@ fn worktree_config_cannot_change_how_refs_are_read() {
 }
 
 #[test]
+fn worktree_config_that_cannot_be_listed_is_not_clean() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fake.git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    // No config.worktree yet: git fails to list it, and that only means it has no entries.
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+
+    // One that is there but can't be parsed is not "no entries".
+    fake.git(&wt, &["config", "--worktree", "some.key", "value"]);
+    let own = repo.join(".git/worktrees/wt/config.worktree");
+    assert!(own.is_file());
+    fs::write(&own, "[extensions\n").unwrap();
+    let problem = dirty_files(&git(), &wt).expect_err("not clean");
+    assert_eq!(problem.code, "config_unreadable", "{problem:?}");
+    // The whole item: git can't list the worktrees either, so it is refused even earlier.
+    let item = inspect_worktree(&git(), &wt);
+    assert!(!item.problems.is_empty(), "{item:#?}");
+    assert_unknown_has_problem(&item);
+}
+
+#[test]
 fn reftable_remote_ref_made_without_a_reflog_is_accepted() {
     let fake = FakeHome::new();
     let Some(repo) = reftable_repo_with_remote(&fake, "proj") else {
