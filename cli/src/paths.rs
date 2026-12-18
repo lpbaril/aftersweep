@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Which object a path names: device + inode on Unix, volume serial + 128-bit file ID on Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,6 +261,9 @@ pub struct SizeResult {
     /// reparse point (cloud placeholders, deduplicated files, WSL links), and anything on another
     /// volume. A link or reparse point given as the root is listed here itself.
     pub skipped: Vec<PathBuf>,
+    /// Newest modification time of `path` itself and of everything read under it (links and
+    /// skipped entries included, as their own entries); `None` only when `path` can't be read.
+    pub newest: Option<SystemTime>,
 }
 
 /// Size of everything under `path`. Links and reparse points are never followed and never counted;
@@ -276,6 +280,7 @@ pub fn dir_size(path: &Path) -> SizeResult {
             return result;
         }
     };
+    note_modified(&mut result, &root);
     if link_or_reparse(&root) {
         result.skipped.push(path.to_path_buf());
         return result;
@@ -306,6 +311,7 @@ pub fn dir_size(path: &Path) -> SizeResult {
                 result.unreadable.push(child);
                 continue;
             };
+            note_modified(&mut result, &meta);
             if link_or_reparse(&meta) {
                 result.skipped.push(child);
             } else if meta.is_dir() {
@@ -322,6 +328,12 @@ pub fn dir_size(path: &Path) -> SizeResult {
         }
     }
     result
+}
+
+fn note_modified(result: &mut SizeResult, meta: &fs::Metadata) {
+    if let Ok(modified) = meta.modified() {
+        result.newest = result.newest.max(Some(modified));
+    }
 }
 
 fn link_or_reparse(meta: &fs::Metadata) -> bool {

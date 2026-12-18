@@ -1,7 +1,9 @@
 //! Core of the `aftersweep` command line: read-only scanning of agent leftovers.
 
+pub mod detect;
 pub mod git;
 pub mod location;
+pub mod model;
 pub mod paths;
 
 use clap::{Parser, Subcommand};

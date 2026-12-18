@@ -1,0 +1,624 @@
+//! Worktrees and uncommitted work: ported from `AgentLeftoverDetectorTests.swift`, plus the new
+//! checks of design rules 2 and 3 and the unusual repository states of Review Focus 3.
+
+mod support;
+
+use aftersweep_core::detect::dirty::dirty_files;
+use aftersweep_core::detect::worktrees::{WorktreeFinder, inspect_worktree, list_worktrees};
+use aftersweep_core::git::{Git, GitCaps};
+use aftersweep_core::model::{AgentTag, Kind, Leftover};
+use aftersweep_core::paths::same_path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use support::FakeHome;
+
+fn git() -> Git {
+    Git::find().expect("find git")
+}
+
+fn finder(repos: &[&Path]) -> WorktreeFinder {
+    WorktreeFinder::new(git(), repos.iter().map(|r| r.to_path_buf()).collect())
+}
+
+fn paths(names: &[&str]) -> Vec<PathBuf> {
+    names.iter().map(PathBuf::from).collect()
+}
+
+/// The rule of the model: whatever is unknown comes with a problem.
+fn assert_unknown_has_problem(item: &Leftover) {
+    let unknown = item.unpushed.is_none()
+        || item.dirty.is_none()
+        || item.ignored_other.is_none()
+        || item.has_stash.is_none()
+        || item.size.is_none()
+        || item.modified.is_none();
+    if unknown {
+        assert!(
+            !item.problems.is_empty(),
+            "unknown without a problem: {item:#?}"
+        );
+    }
+}
+
+/// A repo with a pushed `main`, so only later commits count as unpushed.
+fn repo_with_remote(fake: &FakeHome, name: &str) -> PathBuf {
+    let repo = fake.repo(name);
+    let origin = fake.root().join(format!("{name}-origin.git"));
+    fake.git(
+        &fake.root(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    fake.git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    fake.git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    repo
+}
+
+fn add_commit(fake: &FakeHome, name: &str, dir: &Path) {
+    fs::write(dir.join(name), format!("{name}\n")).unwrap();
+    fake.git(dir, &["add", "-A"]);
+    fake.git(dir, &["commit", "-q", "-m", name]);
+}
+
+fn commit_file(fake: &FakeHome, dir: &Path, name: &str, contents: &str) {
+    let path = dir.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+    fake.git(dir, &["add", "-A"]);
+    fake.git(dir, &["commit", "-q", "-m", name]);
+}
+
+/// A newer mtime, so git can't trust the index's stat data and reads the file.
+fn bump_mtime(path: &Path) {
+    let later = filetime::FileTime::from_system_time(SystemTime::now() + Duration::from_secs(60));
+    filetime::set_file_mtime(path, later).unwrap();
+}
+
+/// Changes the content but not the size (README is 10 bytes), with a newer mtime, so git can only
+/// tell the file changed by reading it, which with a filter means running the clean filter.
+fn same_size_edit(path: &Path) {
+    fs::write(path, [2u8; 10]).unwrap();
+    bump_mtime(path);
+}
+
+/// A path as a POSIX shell inside a script or git config value wants it (forward slashes on Windows).
+fn sh_path(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
+fn script(path: &Path, body: &str) -> PathBuf {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.to_path_buf()
+}
+
+#[test]
+fn linked_worktree_is_found_with_branch_and_unpushed_count() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let wt = fake.worktree(&repo, "wt", Some("codex/x"));
+    add_commit(&fake, "a.txt", &wt);
+    add_commit(&fake, "b.txt", &wt);
+
+    let found = finder(&[&repo]).classify(&wt).expect("listed");
+    assert_eq!(found.kind, Kind::Worktree);
+    assert_eq!(found.branch.as_deref(), Some("codex/x"));
+    assert_eq!(found.unpushed, Some(2));
+    assert_eq!(found.markers, vec![AgentTag::Codex]);
+    assert!(same_path(found.project.as_ref().unwrap(), &repo).unwrap());
+    assert!(!found.detached);
+    assert_eq!(found.dirty, Some(vec![]));
+    assert_eq!(found.ignored_other, Some(vec![]));
+    assert!(found.size.unwrap() > 0);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+
+    let listed = list_worktrees(&git(), &repo).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(same_path(&listed[0].path, &repo).unwrap());
+    assert!(same_path(&listed[1].path, &wt).unwrap());
+    assert_eq!(listed[1].branch.as_deref(), Some("codex/x"));
+}
+
+#[test]
+fn dirty_files_lists_non_ignored_changes() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    fs::write(repo.join(".gitignore"), "x\n").unwrap();
+    let wt = fake.worktree(&repo, "wt", Some("feature"));
+    fs::write(wt.join("scratch.txt"), "x\n").unwrap();
+
+    assert_eq!(dirty_files(&git(), &wt).unwrap(), paths(&["scratch.txt"]));
+    let found = finder(&[&repo]).classify(&wt).expect("listed");
+    assert_eq!(found.dirty, Some(paths(&["scratch.txt"])));
+}
+
+#[test]
+fn detached_worktree_is_marked_detached() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", None);
+    let found = finder(&[&repo]).classify(&wt).expect("listed");
+    assert!(found.detached);
+    assert_eq!(found.branch, None);
+    assert!(found.head.is_some());
+}
+
+#[test]
+fn main_checkout_is_never_a_candidate() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    fake.worktree(&repo, "wt", Some("x"));
+    assert_eq!(finder(&[&repo]).classify(&repo), None);
+}
+
+#[test]
+fn orphan_folder_in_worktrees_dir_is_found() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let orphan = repo.join(".codex-worktrees/old");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("notes.txt"), "old\n").unwrap();
+    let found = finder(&[&repo]).classify(&orphan).expect("listed");
+    assert_eq!(found.kind, Kind::OrphanWorktree);
+    assert!(same_path(found.project.as_ref().unwrap(), &repo).unwrap());
+    assert_eq!(found.markers, vec![AgentTag::Codex]);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_unknown_has_problem(&found);
+}
+
+#[test]
+fn worktree_whose_main_checkout_is_outside_scan_roots_is_not_anything() {
+    let fake = FakeHome::new();
+    let outside = fake.root().join("elsewhere/proj");
+    fs::create_dir_all(&outside).unwrap();
+    fake.git(&outside, &["init", "-q", "--initial-branch=main"]);
+    commit_file(&fake, &outside, "README.md", "fake repo\n");
+    let wt = fake.worktree(&outside, "tkt155-w20261208-d25", Some("x"));
+    let inside = fake.repo("proj");
+    assert_eq!(finder(&[&inside]).classify(&wt), None);
+}
+
+#[test]
+fn git_failure_is_reported_as_problem_not_as_clean() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    // The branch now points at an object that does not exist, so rev-list and status cannot read it.
+    fs::write(
+        repo.join(".git/refs/heads/x"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+    let found = finder(&[&repo]).classify(&wt).expect("still listed");
+    assert!(!found.problems.is_empty(), "{found:#?}");
+    assert_unknown_has_problem(&found);
+
+    let ok = fake.repo("proj2");
+    let wt2 = fake.worktree(&ok, "wt2", Some("y"));
+    let found = finder(&[&ok]).classify(&wt2).expect("listed");
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}
+
+#[test]
+fn sibling_worktree_own_filter_config_is_honoured() {
+    let fake = FakeHome::new();
+    let marker = fake.root().join("sibling-filter-ran");
+    let filter = script(
+        &fake.root().join("sibling-filter.sh"),
+        &format!("touch '{}'\ncat", sh_path(&marker)),
+    );
+    let filter = sh_path(&filter);
+    let repo = fake.repo("proj");
+    commit_file(&fake, &repo, ".gitattributes", "* filter=evil\n");
+    fake.git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    let first = fake.worktree(&repo, "a-first", Some("one"));
+    let second = fake.worktree(&repo, "b-second", Some("two"));
+    fake.git(
+        &second,
+        &["config", "--worktree", "filter.evil.clean", &filter],
+    );
+    fake.git(
+        &second,
+        &["config", "--worktree", "filter.evil.process", &filter],
+    );
+    same_size_edit(&first.join("README.md"));
+    same_size_edit(&second.join("README.md"));
+    let _ = fs::remove_file(&marker);
+
+    let finder = finder(&[&repo]);
+    let first_item = finder.classify(&first).expect("first listed");
+    let second_item = finder.classify(&second).expect("second listed");
+    assert!(first_item.problems.is_empty(), "{:?}", first_item.problems);
+    assert_eq!(first_item.dirty, Some(paths(&["README.md"])));
+    assert!(
+        second_item.has_problem("config_filters"),
+        "{:?}",
+        second_item.problems
+    );
+    assert_eq!(second_item.dirty, None);
+    assert!(!marker.exists(), "filter ran");
+}
+
+/// The shared `.git/config` includes a filter definition only on the second worktree's branch.
+/// Checking the first worktree must not make the second look safe.
+#[test]
+fn conditional_include_in_shared_config_is_honoured() {
+    let fake = FakeHome::new();
+    let marker = fake.root().join("include-filter-ran");
+    let filter = script(
+        &fake.root().join("include-filter.sh"),
+        &format!("touch '{}'\ncat", sh_path(&marker)),
+    );
+    let filter = sh_path(&filter);
+    let evil = fake.root().join("evil.gitconfig");
+    let evil_arg = evil.to_str().unwrap();
+    fake.git(
+        &fake.root(),
+        &["config", "--file", evil_arg, "filter.evil.clean", &filter],
+    );
+    fake.git(
+        &fake.root(),
+        &["config", "--file", evil_arg, "filter.evil.process", &filter],
+    );
+
+    let repo = fake.repo("proj");
+    commit_file(&fake, &repo, ".gitattributes", "* filter=evil\n");
+    let first = fake.worktree(&repo, "a-first", Some("one"));
+    let second = fake.worktree(&repo, "b-second", Some("two"));
+    fake.git(
+        &repo,
+        &["config", "includeIf.onbranch:two.path", &sh_path(&evil)],
+    );
+    same_size_edit(&first.join("README.md"));
+    same_size_edit(&second.join("README.md"));
+    let _ = fs::remove_file(&marker);
+
+    let finder = finder(&[&repo]);
+    let _ = finder.classify(&first);
+    let second_item = finder.classify(&second).expect("second listed");
+    assert!(
+        second_item.has_problem("config_includes"),
+        "{:?}",
+        second_item.problems
+    );
+    assert_eq!(second_item.dirty, None);
+    assert!(!marker.exists(), "filter ran");
+}
+
+#[test]
+fn plain_include_is_not_inspected() {
+    let fake = FakeHome::new();
+    let harmless = fake.root().join("harmless.gitconfig");
+    fake.git(
+        &fake.root(),
+        &[
+            "config",
+            "--file",
+            harmless.to_str().unwrap(),
+            "core.abbrev",
+            "12",
+        ],
+    );
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fake.git(&repo, &["config", "include.path", &sh_path(&harmless)]);
+    fs::write(wt.join("untracked.txt"), "new\n").unwrap();
+
+    let item = finder(&[&repo]).classify(&wt).expect("listed");
+    assert!(item.has_problem("config_includes"), "{:?}", item.problems);
+    assert_eq!(item.dirty, None);
+    let direct = inspect_worktree(&git(), &wt);
+    assert!(
+        direct.has_problem("config_includes"),
+        "{:?}",
+        direct.problems
+    );
+    assert_eq!(direct.dirty, None);
+    assert!(dirty_files(&git(), &wt).is_err());
+}
+
+/// An include naming a FIFO makes every git command that reads config block in `open()`. The
+/// runner's timeout turns that into a bounded failure, and so a refusal. If git does block past
+/// the test's own limit, the test unblocks it itself so the suite can't hang.
+#[cfg(unix)]
+#[test]
+fn include_of_a_fifo_is_refused_within_the_timeout() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Instant;
+
+    let fake = FakeHome::new();
+    let fifo = fake.root().join("include.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: plain system call with a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "proj/.worktrees/wt", Some("x"));
+    // Writing config doesn't read includes.
+    fake.git(&repo, &["config", "include.path", fifo.to_str().unwrap()]);
+    let git = Git::at(git().executable(), Duration::from_secs(1)).unwrap();
+
+    let start = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (repo2, wt2) = (repo.clone(), wt.clone());
+    std::thread::spawn(move || {
+        let classified = WorktreeFinder::new(git.clone(), vec![repo2]).classify(&wt2);
+        let direct = inspect_worktree(&git, &wt2);
+        let _ = tx.send((classified, direct));
+    });
+    let mut result = rx.recv_timeout(Duration::from_secs(60)).ok();
+    if result.is_none() {
+        // Each git blocked in open() on the FIFO returns once a writer opens and closes it.
+        while result.is_none() {
+            // SAFETY: plain system calls; the descriptor is closed right away.
+            unsafe {
+                let fd = libc::open(c_fifo.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK);
+                if fd >= 0 {
+                    libc::close(fd);
+                }
+            }
+            result = rx.recv_timeout(Duration::from_millis(50)).ok();
+        }
+        panic!("git blocked on the FIFO include");
+    }
+    assert!(start.elapsed() < Duration::from_secs(60));
+    let (classified, direct) = result.unwrap();
+    // Refused: either not a leftover at all, or one with a problem; never a clean one.
+    if let Some(item) = classified {
+        assert!(!item.problems.is_empty(), "{item:#?}");
+        assert_unknown_has_problem(&item);
+    }
+    assert!(!direct.problems.is_empty(), "{direct:#?}");
+    assert_unknown_has_problem(&direct);
+}
+
+#[test]
+fn assume_unchanged_file_is_reported() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fs::write(wt.join("README.md"), "edited by an agent\n").unwrap();
+    fake.git(&wt, &["update-index", "--assume-unchanged", "README.md"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.has_problem("hidden_index_entry"),
+        "{:?}",
+        item.problems
+    );
+    assert!(dirty_files(&git(), &wt).is_err());
+
+    let skip = fake.worktree(&repo, "skip", Some("y"));
+    fs::write(skip.join("README.md"), "edited by an agent\n").unwrap();
+    fake.git(&skip, &["update-index", "--skip-worktree", "README.md"]);
+    let item = inspect_worktree(&git(), &skip);
+    assert!(
+        item.has_problem("hidden_index_entry"),
+        "{:?}",
+        item.problems
+    );
+}
+
+#[test]
+fn info_exclude_cannot_hide_new_files() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fs::create_dir(wt.join("src")).unwrap();
+    fs::write(wt.join("src/new.rs"), "fn main() {}\n").unwrap();
+    fs::write(repo.join(".git/info/exclude"), "src/new.rs\nsrc/\n").unwrap();
+    assert_eq!(dirty_files(&git(), &wt).unwrap(), paths(&["src/new.rs"]));
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.dirty, Some(paths(&["src/new.rs"])));
+}
+
+#[test]
+fn show_untracked_no_cannot_hide_new_files() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fake.git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(wt.join("new.txt"), "work\n").unwrap();
+    assert_eq!(dirty_files(&git(), &wt).unwrap(), paths(&["new.txt"]));
+}
+
+#[test]
+fn locally_changed_gitignore_needs_a_person() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    commit_file(&fake, &repo, ".gitignore", "node_modules/\n");
+    let edited = fake.worktree(&repo, "edited", Some("x"));
+    fs::write(edited.join(".gitignore"), "node_modules/\n*.rs\n").unwrap();
+    let item = inspect_worktree(&git(), &edited);
+    assert!(item.has_problem("gitignore_changed"), "{:?}", item.problems);
+
+    let added = fake.worktree(&repo, "added", Some("y"));
+    fs::create_dir(added.join("src")).unwrap();
+    fs::write(added.join("src/.gitignore"), "*\n").unwrap();
+    let item = inspect_worktree(&git(), &added);
+    assert!(item.has_problem("gitignore_changed"), "{:?}", item.problems);
+
+    // Committed on this branch but on no remote: still not the rules anyone agreed to.
+    let committed = fake.worktree(&repo, "committed", Some("z"));
+    commit_file(&fake, &committed, ".gitignore", "node_modules/\nsecret/\n");
+    let item = inspect_worktree(&git(), &committed);
+    assert!(
+        item.has_problem("gitignore_unpushed"),
+        "{:?}",
+        item.problems
+    );
+}
+
+#[test]
+fn crlf_gitignore_matches_after_normalising() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    commit_file(&fake, &repo, ".gitignore", "node_modules/\n.env\n");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fs::write(wt.join(".gitignore"), "node_modules/\r\n.env\r\n").unwrap();
+    bump_mtime(&wt.join(".gitignore"));
+    // A tool's own cache `.gitignore`, written with Windows line endings.
+    fs::create_dir(wt.join(".ruff_cache")).unwrap();
+    fs::write(
+        wt.join(".ruff_cache/.gitignore"),
+        "# Automatically created by ruff.\r\n*\r\n",
+    )
+    .unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        !item.has_problem("gitignore_changed"),
+        "{:?}",
+        item.problems
+    );
+    assert_eq!(item.ignored_other, Some(vec![]));
+
+    // A real change with Windows line endings is still a change.
+    let changed = fake.worktree(&repo, "changed", Some("y"));
+    fs::write(
+        changed.join(".gitignore"),
+        "node_modules/\r\n.env\r\n*.rs\r\n",
+    )
+    .unwrap();
+    let item = inspect_worktree(&git(), &changed);
+    assert!(item.has_problem("gitignore_changed"), "{:?}", item.problems);
+}
+
+#[test]
+fn ignored_env_file_is_listed_as_not_rebuildable() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    commit_file(&fake, &repo, ".gitignore", ".env\nnode_modules/\n*.log\n");
+    fake.git(&repo, &["push", "-q", "origin", "main"]);
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fs::write(wt.join(".env"), "TOKEN=secret\n").unwrap();
+    fs::create_dir_all(wt.join("node_modules/left-pad")).unwrap();
+    fs::write(wt.join("node_modules/left-pad/index.js"), "x\n").unwrap();
+    fs::create_dir_all(wt.join("web/node_modules")).unwrap();
+    fs::write(wt.join("web/node_modules/a.js"), "x\n").unwrap();
+    fs::write(wt.join("debug.log"), "x\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.ignored_other, Some(paths(&[".env", "debug.log"])));
+    assert_eq!(item.dirty, Some(vec![]));
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+}
+
+#[test]
+fn old_git_marks_items_git_too_old() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    let orphan_like = fake.worktree(&repo, "proj/.worktrees/agent", Some("y"));
+    let old = git().with_caps(GitCaps {
+        version: (2, 39, 5),
+        attr_source: false,
+    });
+    let direct = inspect_worktree(&old, &wt);
+    assert!(direct.has_problem("git_too_old"), "{:?}", direct.problems);
+    assert_unknown_has_problem(&direct);
+    let finder = WorktreeFinder::new(old, vec![repo.clone()]);
+    let listed = finder
+        .classify(&orphan_like)
+        .expect("listed, with a problem");
+    assert!(listed.has_problem("git_too_old"), "{:?}", listed.problems);
+    assert_unknown_has_problem(&listed);
+}
+
+/// Review Focus 3: each state gives correct data or a problem, never a clean answer by mistake.
+#[test]
+fn unusual_repo_states_are_never_clean() {
+    let fake = FakeHome::new();
+
+    // Rebase stopped on a conflict.
+    let repo = fake.repo("rebasing");
+    let wt = fake.worktree(&repo, "rebasing-wt", Some("topic"));
+    commit_file(&fake, &wt, "README.md", "topic side\n");
+    commit_file(&fake, &repo, "README.md", "main side\n");
+    let out = fake.git_unchecked(&wt, &["rebase", "main"]);
+    assert!(!out.status.success(), "expected a conflict");
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.has_problem("operation_in_progress"),
+        "{:?}",
+        item.problems
+    );
+    assert!(
+        item.dirty
+            .as_ref()
+            .is_some_and(|d| d.contains(&PathBuf::from("README.md"))),
+        "{item:#?}"
+    );
+    assert_unknown_has_problem(&item);
+
+    // Shallow clone: git answers correctly.
+    let origin = fake.repo("origin");
+    add_commit(&fake, "second.txt", &origin);
+    let shallow = fake.home().join("shallow");
+    let url = format!("file://{}", sh_path(&origin));
+    let url = if url.starts_with("file:///") {
+        url
+    } else {
+        url.replacen("file://", "file:///", 1)
+    };
+    fake.git(
+        &fake.home(),
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            &url,
+            shallow.to_str().unwrap(),
+        ],
+    );
+    let wt = fake.worktree(&shallow, "shallow-wt", Some("topic"));
+    add_commit(&fake, "local.txt", &wt);
+    fs::write(wt.join("new.txt"), "work\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.unpushed, Some(1), "{item:#?}");
+    assert_eq!(item.dirty, Some(paths(&["new.txt"])));
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+
+    // Sparse checkout: files outside the cone are skip-worktree entries, which hide changes.
+    let repo = fake.repo("sparse");
+    commit_file(&fake, &repo, "sub/kept.txt", "kept\n");
+    commit_file(&fake, &repo, "other/hidden.txt", "hidden\n");
+    let wt = fake.worktree(&repo, "sparse-wt", Some("topic"));
+    fake.git(&wt, &["sparse-checkout", "set", "sub"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.has_problem("hidden_index_entry"),
+        "{:?}",
+        item.problems
+    );
+    assert_unknown_has_problem(&item);
+
+    // SHA-256 repository: git answers correctly.
+    let repo = fake.home().join("sha256");
+    fs::create_dir(&repo).unwrap();
+    fake.git(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "--object-format=sha256",
+            "--initial-branch=main",
+        ],
+    );
+    commit_file(&fake, &repo, "README.md", "fake repo\n");
+    let wt = fake.worktree(&repo, "sha256-wt", Some("topic"));
+    add_commit(&fake, "local.txt", &wt);
+    fs::write(wt.join("new.txt"), "work\n").unwrap();
+    let found = finder(&[&repo]).classify(&wt).expect("listed");
+    assert_eq!(found.kind, Kind::Worktree);
+    assert_eq!(found.head.as_ref().map(String::len), Some(64), "{found:#?}");
+    // No remote: every commit counts.
+    assert_eq!(found.unpushed, Some(2));
+    assert_eq!(found.dirty, Some(paths(&["new.txt"])));
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+}

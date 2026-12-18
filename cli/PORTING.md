@@ -11,6 +11,48 @@ A Swift test that cannot apply off the Mac is listed here with one line saying w
 | `testChildHoldingThePipeOpenIsBounded` | `git::child_holding_the_pipe_open_is_bounded` | ported, Unix only: same reason and same Windows coverage |
 | `testTimedOutGitIsAGitProblemNeverClean` | `git::timed_out_git_is_a_git_problem_never_clean` | ported (runner level), Unix only: same reason; the scan-level `gitProblem` check comes with the scanner |
 | `testBareRepositoryIsNeverFoundImplicitly` | `git::bare_repository_is_never_found_implicitly` | ported |
+| `testLinkedWorktreeIsFoundWithBranchAndUnpushedCount` | `detect_worktrees::linked_worktree_is_found_with_branch_and_unpushed_count` | ported (through `WorktreeFinder::classify` with the repos given; scan roots come with the scanner) |
+| `testDirtyFilesListsNonIgnoredChanges` | `detect_worktrees::dirty_files_lists_non_ignored_changes` | ported |
+| `testDetachedWorktreeIsMarkedDetached` | `detect_worktrees::detached_worktree_is_marked_detached` | ported |
+| `testMainCheckoutIsNeverACandidate` | `detect_worktrees::main_checkout_is_never_a_candidate` | ported (worktree level; the scan-level check comes with the scanner) |
+| `testOrphanFolderInWorktreesDirIsFound` | `detect_worktrees::orphan_folder_in_worktrees_dir_is_found` | ported |
+| `testWorktreeWhoseMainCheckoutIsOutsideScanRootsIsNotAnything` | `detect_worktrees::worktree_whose_main_checkout_is_outside_scan_roots_is_not_anything` | ported (worktree level) |
+| `testGitFailureIsReportedAsProblemNotAsClean` | `detect_worktrees::git_failure_is_reported_as_problem_not_as_clean` | ported |
+| `testSiblingWorktreeOwnFilterConfigIsHonoured` | `detect_worktrees::sibling_worktree_own_filter_config_is_honoured` | ported |
+| `testConditionalIncludeInSharedConfigIsHonoured` | `detect_worktrees::conditional_include_in_shared_config_is_honoured` | ported |
+| `testPlainIncludeIsNotInspected` | `detect_worktrees::plain_include_is_not_inspected` | ported |
+| `testIncludeOfAFifoIsRefusedWithinTheTimeout` | `detect_worktrees::include_of_a_fifo_is_refused_within_the_timeout` | ported, Unix only: Windows has no FIFO files (its named pipes live in `\\.\pipe\`, outside the file system an include path names); a git that blocks is still bounded there by the runner's timeout, covered by `git::timed_out_run_kills_the_whole_process_tree` |
+
+## Worktrees and uncommitted work (`detect/`, design rules 2 and 3)
+
+Problem codes (`model::codes`):
+
+| Code | Meaning |
+| --- | --- |
+| `git_unavailable` | git's version check failed (timed out, couldn't start, gave no version); nothing else was asked, and the scan doesn't ask again for each item |
+| `git_too_old` | git is older than 2.40 (no `--attr-source`); nothing was asked |
+| `git_failed` | a git command failed, timed out, or printed something not understood (the text names the command) |
+| `config_unreadable` | the repository config, or an `info/attributes` entry, could not be read |
+| `config_includes` | the repository config includes other files |
+| `config_filters` | the repository config defines filter or textconv commands |
+| `config_commands` | the repository config names another program git may start |
+| `info_attributes` | a git folder has a non-empty (or non-regular) `info/attributes` |
+| `hidden_index_entry` | an assume-unchanged or skip-worktree index entry (sparse checkouts have them) |
+| `gitignore_changed` | a `.gitignore` was added or changed locally (beyond line endings), or ignores itself |
+| `gitignore_unpushed` | a `.gitignore` was changed in commits no remote holds (with no remote: in any commit) |
+| `operation_in_progress` | a rebase, `am`, merge, cherry-pick, revert or bisect is in progress in the checkout (*new*) |
+| `worktree_unverified` | a worktree folder's state could not be verified against git's own records |
+| `worktree_entry_unreadable` | an entry in git's worktree records could not be read |
+| `unreadable_entries` | something inside the item could not be read: its size and contents are incomplete |
+
+Differences from Swift, all in the safe direction or new:
+- No list is cut to 20 names: the same complete set is used for decisions and saving (design rule 2).
+- Ignored files that aren't build output or a tool cache (`.env`, say) are listed in `ignored_other` (design rule 3). A folder `ls-files --directory` collapses is kept only if it holds something other than folders named like build output.
+- A modified tracked `.gitignore` whose committed, staged and working copies are equal once CRLF is read as LF is not a change, and the tool-cache `.gitignore`s match with CRLF too (design rule 2).
+- A git run that times out stops the item's remaining git checks (one timeout per item, not one per command); `info/attributes` that can't be examined refuses (Swift read it as absent).
+- A linked worktree's `has_stash` is `Some(false)`: stashes live in the shared repository, so removing a worktree loses none. A verified orphan has no repository, so its git facts are zero and empty; an unverified one leaves them unknown.
+- `status` still runs with `--ignore-submodules=all`, as in Swift: work inside a submodule is not listed here; refusing candidates that hold a submodule or nested repository is design rule 6 (protected data, still to come).
+- On Windows the runner's `GIT_CONFIG_NOSYSTEM` drops a system-wide `core.autocrlf`, so files checked out with CRLF may read as modified once their stat data changes. That is the safe direction (more is reported dirty); the tests run without `core.autocrlf`.
 
 ## Cloud folder detection (`location.rs`, design rule 10)
 
