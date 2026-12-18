@@ -420,7 +420,7 @@ fn reserved_device_name(name: &str) -> bool {
 /// How a Linux file system compares names.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinuxFsCase {
+pub(crate) enum LinuxFsCase {
     /// Case-sensitive, unless the folder has the casefold attribute (ext4, f2fs, tmpfs, bcachefs).
     SensitiveUnlessCasefold,
     Insensitive,
@@ -429,7 +429,7 @@ enum LinuxFsCase {
 /// The case rule of a Linux file system from its `statfs` magic number (`linux/magic.h`); `None`
 /// when it is not known. 9p is WSL's `/mnt/c` (drvfs) only when running under WSL.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn linux_fs_case(magic: u64, wsl: bool) -> Option<LinuxFsCase> {
+pub(crate) fn linux_fs_case(magic: u64, wsl: bool) -> Option<LinuxFsCase> {
     const V9FS: u64 = 0x0102_1997;
     match magic {
         0xEF53 // ext2, ext3, ext4
@@ -460,6 +460,30 @@ fn linux_fs_case(magic: u64, wsl: bool) -> Option<LinuxFsCase> {
         V9FS if wsl => Some(LinuxFsCase::Insensitive),
         _ => None,
     }
+}
+
+/// True when running under WSL (its interop entry is registered with binfmt_misc).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn running_under_wsl() -> bool {
+    ["WSLInterop", "WSLInterop-late"]
+        .iter()
+        .any(|name| Path::new("/proc/sys/fs/binfmt_misc").join(name).exists())
+}
+
+/// `statfs` of the file system holding `path`, links followed. Nothing is opened.
+#[cfg(unix)]
+pub(crate) fn statfs(path: &Path) -> io::Result<libc::statfs> {
+    sys::statfs(path)
+}
+
+/// The file system magic number in `info` (`linux/magic.h`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn statfs_magic(info: &libc::statfs) -> u64 {
+    // `f_type` is a signed word on glibc (32 bits on 32-bit systems) and unsigned on musl.
+    // Every magic fits in 32 bits, so going through `u32` never sign-extends one.
+    #[allow(clippy::unnecessary_cast)]
+    let magic = info.f_type as u32 as u64;
+    magic
 }
 
 #[cfg(unix)]
@@ -493,6 +517,17 @@ mod sys {
     fn c_path(path: &Path) -> io::Result<CString> {
         CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+    }
+
+    pub fn statfs(path: &Path) -> io::Result<libc::statfs> {
+        let c = c_path(path)?;
+        // SAFETY: `statfs` is a plain C struct, for which all zero bytes are a valid value.
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is a NUL-terminated string that outlives the call; `info` is writable.
+        if unsafe { libc::statfs(c.as_ptr(), &mut info) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
     }
 
     #[cfg(target_os = "macos")]
@@ -541,14 +576,8 @@ mod sys {
         if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs_info) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // `f_type` is a signed word on glibc (32 bits on 32-bit systems) and unsigned on musl.
-        // Every magic fits in 32 bits, so going through `u32` never sign-extends one.
-        #[allow(clippy::unnecessary_cast)]
-        let magic = fs_info.f_type as u32 as u64;
-        let wsl = ["WSLInterop", "WSLInterop-late"]
-            .iter()
-            .any(|name| Path::new("/proc/sys/fs/binfmt_misc").join(name).exists());
-        match linux_fs_case(magic, wsl) {
+        let magic = super::statfs_magic(&fs_info);
+        match linux_fs_case(magic, super::running_under_wsl()) {
             Some(LinuxFsCase::Insensitive) => return Ok(false),
             Some(LinuxFsCase::SensitiveUnlessCasefold) => {}
             None => {
