@@ -494,6 +494,7 @@ fn qsettings_values_are_decoded_or_refused() {
         "/home/me/Nextcloud/"
     );
     assert_eq!(decode_qsettings_value(r#""/a,b\\c""#).unwrap(), r"/a,b\c");
+    assert_eq!(decode_qsettings_value(r#""/a;b""#).unwrap(), "/a;b");
     assert_eq!(decode_qsettings_value(r"/caf\xe9").unwrap(), "/café");
     assert_eq!(decode_qsettings_value(r"/x\xd83d\xde00").unwrap(), "/x😀");
     assert_eq!(
@@ -510,6 +511,7 @@ fn qsettings_values_are_decoded_or_refused() {
         r"/x\x110000",
         r"/x\xd83d",
         "/a,b",
+        "/a;b",
         "\"/open",
         "@Variant(\\0\\0)",
     ] {
@@ -522,9 +524,11 @@ fn qsettings_values_are_decoded_or_refused() {
 fn unreadable_root_outside_home_is_only_a_problem() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().unwrap();
-    let home = make_dir(&tmp.path().join("home"));
-    let item = make_dir(&tmp.path().join("code"));
-    let other = make_dir(&tmp.path().join("other-user"));
+    // Canonical: a link on the way to a root (macOS `/var`) would make it a doubt.
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let home = make_dir(&base.join("home"));
+    let item = make_dir(&base.join("code"));
+    let other = make_dir(&base.join("other-user"));
     let locked_in_home = make_dir(&home.join("locked"));
     make_dir(&other.join("OneDrive"));
     make_dir(&locked_in_home.join("OneDrive"));

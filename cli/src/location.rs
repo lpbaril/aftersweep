@@ -109,7 +109,8 @@ fn root_failure_blocks(permission_denied: bool, may_be_under_home: impl FnOnce()
 
 /// Whether `root` (which can't be resolved) may be `home` or inside it: its deepest ancestor that
 /// resolves is resolved, and that path and its ancestors are compared with `home` by identity.
-/// Every doubt (a relative path, `..`, nothing resolves, an identity that can't be taken) is yes.
+/// Every doubt (a relative path, `..`, nothing resolves, a link or junction on the part that
+/// resolves, an identity that can't be taken) is yes.
 fn may_be_under(root: &Path, home: &Path) -> bool {
     if !root.is_absolute()
         || root
@@ -121,13 +122,21 @@ fn may_be_under(root: &Path, home: &Path) -> bool {
     let Ok(home_id) = paths::resolve(home).and_then(|h| Identity::of(&h)) else {
         return true;
     };
-    let Some(resolved) = root
+    let Some((deepest, resolved)) = root
         .ancestors()
         .skip(1)
-        .find_map(|a| paths::resolve(a).ok())
+        .find_map(|a| paths::resolve(a).ok().map(|resolved| (a, resolved)))
     else {
         return true;
     };
+    // A link on the way can lead somewhere else than its resolved form says, for whoever
+    // reaches the rest of the path.
+    if deepest
+        .ancestors()
+        .any(|a| paths::is_link_or_reparse(a).unwrap_or(true))
+    {
+        return true;
+    }
     resolved
         .ancestors()
         .any(|a| Identity::of(a).map_or(true, |id| id == home_id))
@@ -172,7 +181,8 @@ pub fn detect(home: &Path) -> LocationEnv {
 
 /// Finds the cloud folders registered for the user whose home is `home`, and whether this is WSL.
 /// Registrations that can't be read are listed in [`LocationEnv::problems`] (with the provider's
-/// default folder as a root where there is one); detection never fails.
+/// default folder as a root where there is one); detection never fails. A registry entry of this
+/// user that can't be read also makes every path unknown ([`LocationEnv::root_failure`]).
 ///
 /// - Dropbox: its `info.json` (`~/.dropbox`; `%LOCALAPPDATA%` / `%APPDATA%\Dropbox` on Windows).
 /// - Unix: OneDrive (abraunegg client: `onedrive/config` `sync_dir`, and `~/OneDrive`) and
@@ -196,16 +206,15 @@ pub fn detect_with(home: &Path, sources: &DetectSources) -> LocationEnv {
             found.root(home.join(folder), "Google Drive");
         }
         if sources.registry {
-            registry::cloud_roots(&mut found);
+            let me = registry::current_user_sid();
+            registry_scan::cloud_roots(&registry::System, me.as_deref(), &mut found);
         }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let wsl = sources.wsl_probe && paths::running_under_wsl();
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let wsl = false;
-    let mut env = LocationEnv::new(found.roots, wsl, home);
-    env.problems.splice(0..0, found.problems);
-    env
+    found.into_env(wsl, home)
 }
 
 /// Roots and problems collected by [`detect_with`].
@@ -213,9 +222,28 @@ pub fn detect_with(home: &Path, sources: &DetectSources) -> LocationEnv {
 struct Found {
     roots: Vec<CloudRoot>,
     problems: Vec<String>,
+    /// A registration of this user that can't be read: their roots aren't all known, so no path
+    /// is known to be outside them.
+    blocking: Option<String>,
 }
 
 impl Found {
+    fn into_env(self, wsl: bool, home: &Path) -> LocationEnv {
+        let mut env = LocationEnv::new(self.roots, wsl, home);
+        env.problems.splice(0..0, self.problems);
+        if let Some(blocking) = self.blocking {
+            env.root_failure.get_or_insert(blocking);
+        }
+        env
+    }
+
+    /// `problem` hides roots of this user: recorded, and every path becomes unknown.
+    #[cfg(any(windows, test))]
+    fn block(&mut self, problem: String) {
+        self.blocking.get_or_insert_with(|| problem.clone());
+        self.problems.push(problem);
+    }
+
     fn root(&mut self, path: PathBuf, provider: &str) {
         self.roots.push(CloudRoot {
             path,
@@ -600,8 +628,8 @@ fn expand_home(value: &str, home: &Path) -> PathBuf {
 /// A value from a Qt `QSettings` INI file (Nextcloud's configuration): quoted parts, and the
 /// escapes `\\ \" \' \? \a \b \f \n \r \t \v`, `\x` + hex digits and `\` + octal digits (each
 /// one UTF-16 code unit, surrogate pairs combined), and `@@` for a leading `@`. A value that
-/// can't be decoded (an unknown escape, a list, an unclosed quote, a `@Type(…)` value, broken
-/// UTF-16) is an error.
+/// can't be decoded (an unknown escape, a list, an unquoted `;`, an unclosed quote, a `@Type(…)`
+/// value, broken UTF-16) is an error.
 pub fn decode_qsettings_value(raw: &str) -> Result<String, String> {
     let mut text = raw.trim_matches([' ', '\t']);
     let mut units: Vec<u16> = Vec::new();
@@ -618,6 +646,7 @@ pub fn decode_qsettings_value(raw: &str) -> Result<String, String> {
         match c {
             '"' => quoted = !quoted,
             ',' if !quoted => return Err("is a list, not one path".to_string()),
+            ';' if !quoted => return Err("has an unquoted ;".to_string()),
             '\\' => {
                 let Some(escape) = chars.next() else {
                     return Err("ends in a lone backslash".to_string());
@@ -987,16 +1016,208 @@ mod sys {
     }
 }
 
-/// Read-only access to the registry: every key is opened with `KEY_READ` and closed on drop.
-/// A key or value that isn't there is normal; any other failure is recorded as a problem.
+/// The registry as the cloud-folder scan reads it: the Win32 registry on Windows
+/// ([`registry::System`]), a fake in tests. Keys are named by hive and path, values by name; names
+/// are UTF-16 as the registry keeps them.
+#[cfg(any(windows, test))]
+mod registry_scan {
+    use super::Found;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Hive {
+        CurrentUser,
+        LocalMachine,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct KeyPath {
+        pub hive: Hive,
+        pub parts: Vec<Vec<u16>>,
+    }
+
+    impl KeyPath {
+        pub fn new(hive: Hive, path: &str) -> KeyPath {
+            KeyPath {
+                hive,
+                parts: path.split('\\').map(wide).collect(),
+            }
+        }
+
+        pub fn child(&self, name: &[u16]) -> KeyPath {
+            let mut child = self.clone();
+            child.parts.push(name.to_vec());
+            child
+        }
+
+        /// `HKCU\Software\…`, for problems.
+        pub fn display(&self) -> String {
+            let mut text = match self.hive {
+                Hive::CurrentUser => "HKCU".to_string(),
+                Hive::LocalMachine => "HKLM".to_string(),
+            };
+            for part in &self.parts {
+                text.push('\\');
+                text.push_str(&String::from_utf16_lossy(part));
+            }
+            text
+        }
+    }
+
+    pub fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    /// Read-only registry access. `Ok(None)`: the key (or value) isn't there. `Err`: it is there
+    /// but can't be read, as a problem to report.
+    pub trait Reader {
+        fn subkeys(&self, key: &KeyPath) -> Result<Option<Vec<Vec<u16>>>, String>;
+        fn value_names(&self, key: &KeyPath) -> Result<Option<Vec<Vec<u16>>>, String>;
+        /// A string value, without its terminating NUL.
+        fn string(&self, key: &KeyPath, value: &[u16]) -> Result<Option<OsString>, String>;
+        /// `value` with its `%NAME%` references expanded; `None` when that fails.
+        fn expand(&self, value: &OsString) -> Option<OsString>;
+    }
+
+    /// Every cloud folder the registry names for the user whose string SID is `me` (every user's
+    /// when `me` is `None`). Each entry is read on its own: one that can't be read is a problem,
+    /// and the entries after it are still read. One that may be this user's makes every path
+    /// unknown ([`Found::block`]), since a root of theirs may be missing.
+    pub fn cloud_roots(reader: &impl Reader, me: Option<&str>, found: &mut Found) {
+        onedrive_accounts(reader, found);
+        sync_roots(reader, me, found);
+        google_drive_mount_point(reader, found);
+    }
+
+    /// `value` as a root, unless it is empty (nothing configured).
+    fn take(found: &mut Found, value: OsString, provider: &str, source: &str) {
+        if !value.is_empty() {
+            found.configured_root(PathBuf::from(value), provider, source);
+        }
+    }
+
+    /// OneDrive's `UserFolder` for every account of this user (`HKCU`).
+    fn onedrive_accounts(reader: &impl Reader, found: &mut Found) {
+        let accounts = KeyPath::new(Hive::CurrentUser, r"Software\Microsoft\OneDrive\Accounts");
+        let names = match reader.subkeys(&accounts) {
+            Ok(Some(names)) => names,
+            Ok(None) => return,
+            Err(problem) => return found.block(problem),
+        };
+        let user_folder = wide("UserFolder");
+        for name in names {
+            let account = accounts.child(&name);
+            match reader.string(&account, &user_folder) {
+                Ok(Some(folder)) => {
+                    let source = format!(r"{}\UserFolder", account.display());
+                    take(found, folder, "OneDrive", &source);
+                }
+                Ok(None) => {}
+                Err(problem) => found.block(problem),
+            }
+        }
+    }
+
+    /// The user SID in a `SyncRootManager` key name, `<provider>!<SID>!<account>`.
+    pub fn sync_root_owner(id: &str) -> Option<&str> {
+        let owner = id.split('!').nth(1)?;
+        owner
+            .get(..4)
+            .is_some_and(|start| start.eq_ignore_ascii_case("S-1-"))
+            .then_some(owner)
+    }
+
+    /// Sync roots registered with the Cloud Files API. Keys are `<provider>!<SID>!<account>`,
+    /// each with `UserSyncRoots` values named by user SID. Another user's keys are never opened;
+    /// one whose owner can't be told is read as this user's.
+    fn sync_roots(reader: &impl Reader, me: Option<&str>, found: &mut Found) {
+        let manager = KeyPath::new(
+            Hive::LocalMachine,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager",
+        );
+        let ids = match reader.subkeys(&manager) {
+            Ok(Some(ids)) => ids,
+            Ok(None) => return,
+            Err(problem) => return found.block(problem),
+        };
+        let is_me = |sid: &str| me.is_none_or(|me| me.eq_ignore_ascii_case(sid));
+        for id in ids {
+            let id_text = String::from_utf16_lossy(&id);
+            if sync_root_owner(&id_text).is_some_and(|owner| !is_me(owner)) {
+                continue;
+            }
+            let provider = match id_text.split('!').next() {
+                Some(p) if !p.is_empty() => p,
+                _ => "cloud sync",
+            };
+            let roots = manager.child(&id).child(&wide("UserSyncRoots"));
+            let users = match reader.value_names(&roots) {
+                Ok(Some(users)) => users,
+                Ok(None) => continue,
+                Err(problem) => {
+                    found.block(problem);
+                    continue;
+                }
+            };
+            for user in users {
+                let user_text = String::from_utf16_lossy(&user);
+                if !is_me(&user_text) {
+                    continue;
+                }
+                match reader.string(&roots, &user) {
+                    Ok(Some(path)) => {
+                        let source = format!(r"{}\{user_text}", roots.display());
+                        take(found, path, provider, &source);
+                    }
+                    Ok(None) => {}
+                    Err(problem) => found.block(problem),
+                }
+            }
+        }
+    }
+
+    /// Google Drive for desktop's `DefaultMountPoint` (a drive letter or a folder; it may use
+    /// environment variables), from the scope that wins: override, then user, then host-wide. A
+    /// scope that can't be read is a problem, and the next one is tried. (The mounted drive is
+    /// also recognised by its volume label, so this is not this user's only record of it.)
+    fn google_drive_mount_point(reader: &impl Reader, found: &mut Found) {
+        let value_name = wide("DefaultMountPoint");
+        for (hive, path) in [
+            (Hive::LocalMachine, r"Software\Policies\Google\DriveFS"),
+            (Hive::CurrentUser, r"Software\Google\DriveFS"),
+            (Hive::LocalMachine, r"Software\Google\DriveFS"),
+        ] {
+            let key = KeyPath::new(hive, path);
+            let value = match reader.string(&key, &value_name) {
+                Ok(Some(value)) if !value.is_empty() => value,
+                Ok(_) => continue,
+                Err(problem) => {
+                    found.problems.push(problem);
+                    continue;
+                }
+            };
+            let source = format!(r"{}\DefaultMountPoint", key.display());
+            let Some(value) = reader.expand(&value) else {
+                found.problems.push(format!("{source} can't be expanded"));
+                continue;
+            };
+            let mount = super::google_drive_mount_point(&value.to_string_lossy());
+            found.configured_root(mount, "Google Drive", &source);
+            return;
+        }
+    }
+}
+
+/// Read-only access to the Win32 registry: every key is opened with `KEY_READ` and closed on drop.
+/// A key or value that isn't there is normal; any other failure is reported to the caller.
 #[cfg(windows)]
 mod registry {
-    use super::Found;
+    use super::registry_scan::{Hive, KeyPath, Reader};
     use std::ffi::OsString;
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
@@ -1013,7 +1234,7 @@ mod registry {
 
     /// No key here has anywhere near this many subkeys or values; stops a runaway enumeration.
     const MAX_ENTRIES: u32 = 10_000;
-    /// Registry strings longer than this (in UTF-16 units) are not paths; they are skipped.
+    /// Registry strings longer than this (in UTF-16 units) are not paths: an error.
     const MAX_STRING_UNITS: usize = 1 << 16;
 
     /// A failed registry call, as a problem naming `what` was being read.
@@ -1030,14 +1251,34 @@ mod registry {
         status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
-    }
-
     fn nul_terminated(units: &[u16]) -> Vec<u16> {
         let mut out = units.to_vec();
         out.push(0);
         out
+    }
+
+    /// The registry of this computer, as seen by this process.
+    pub struct System;
+
+    impl Reader for System {
+        fn subkeys(&self, key: &KeyPath) -> Result<Option<Vec<Vec<u16>>>, Failure> {
+            Key::open(key)?.map(|key| key.subkeys()).transpose()
+        }
+
+        fn value_names(&self, key: &KeyPath) -> Result<Option<Vec<Vec<u16>>>, Failure> {
+            Key::open(key)?.map(|key| key.value_names()).transpose()
+        }
+
+        fn string(&self, key: &KeyPath, value: &[u16]) -> Result<Option<OsString>, Failure> {
+            match Key::open(key)? {
+                Some(key) => key.string(value),
+                None => Ok(None),
+            }
+        }
+
+        fn expand(&self, value: &OsString) -> Option<OsString> {
+            expand_environment(value)
+        }
     }
 
     struct Key {
@@ -1055,14 +1296,19 @@ mod registry {
 
     impl Key {
         /// `None` when the key isn't there.
-        fn open(parent: HKEY, parent_name: &str, sub: &[u16]) -> Result<Option<Key>, Failure> {
-            let name = format!("{parent_name}\\{}", String::from_utf16_lossy(sub));
-            let sub = nul_terminated(sub);
+        fn open(path: &KeyPath) -> Result<Option<Key>, Failure> {
+            let name = path.display();
+            let hive = match path.hive {
+                Hive::CurrentUser => HKEY_CURRENT_USER,
+                Hive::LocalMachine => HKEY_LOCAL_MACHINE,
+            };
+            // Key names can't contain `\`, so joining the parts with it is unambiguous.
+            let sub = nul_terminated(&path.parts.join(&u16::from(b'\\')));
             let mut handle: HKEY = null_mut();
             // SAFETY: `sub` is NUL-terminated and outlives the call; `handle` is writable.
             let status = unsafe {
                 RegOpenKeyExW(
-                    parent,
+                    hive,
                     sub.as_ptr(),
                     0,
                     KEY_READ | KEY_WOW64_64KEY,
@@ -1074,10 +1320,6 @@ mod registry {
                 s if absent(s) => Ok(None),
                 s => Err(failure(&name, s)),
             }
-        }
-
-        fn child(&self, sub: &[u16]) -> Result<Option<Key>, Failure> {
-            Key::open(self.handle, &self.name, sub)
         }
 
         /// Names of the subkeys (a key name has at most 255 characters).
@@ -1199,7 +1441,7 @@ mod registry {
     }
 
     /// The string SID of the user this process runs as (`S-1-5-21-…`).
-    fn current_user_sid() -> Option<String> {
+    pub fn current_user_sid() -> Option<String> {
         let mut token: HANDLE = null_mut();
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is writable.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -1246,112 +1488,6 @@ mod registry {
         // SAFETY: `text` was allocated by `ConvertSidToStringSidW` with `LocalAlloc`.
         unsafe { LocalFree(text as HLOCAL) };
         Some(sid)
-    }
-
-    pub fn cloud_roots(found: &mut Found) {
-        if let Err(problem) = onedrive_accounts(found) {
-            found.problems.push(problem);
-        }
-        if let Err(problem) = sync_roots(found) {
-            found.problems.push(problem);
-        }
-        if let Err(problem) = google_drive_mount_point(found) {
-            found.problems.push(problem);
-        }
-    }
-
-    fn onedrive_accounts(found: &mut Found) -> Result<(), Failure> {
-        let Some(accounts) = Key::open(
-            HKEY_CURRENT_USER,
-            "HKCU",
-            &wide(r"Software\Microsoft\OneDrive\Accounts"),
-        )?
-        else {
-            return Ok(());
-        };
-        for account in accounts.subkeys()? {
-            let Some(key) = accounts.child(&account)? else {
-                continue;
-            };
-            if let Some(folder) = key.string(&wide("UserFolder"))? {
-                let source = format!(r"{}\UserFolder", key.name);
-                found.configured_root(PathBuf::from(folder), "OneDrive", &source);
-            }
-        }
-        Ok(())
-    }
-
-    /// Sync roots registered with the Cloud Files API, for this user only (every user's when
-    /// this user's SID can't be found). Keys are `<provider>!<user SID>!<account>`, each with
-    /// `UserSyncRoots` values named by user SID.
-    fn sync_roots(found: &mut Found) -> Result<(), Failure> {
-        let Some(manager) = Key::open(
-            HKEY_LOCAL_MACHINE,
-            "HKLM",
-            &wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"),
-        )?
-        else {
-            return Ok(());
-        };
-        let me = current_user_sid();
-        for id in manager.subkeys()? {
-            let id_text = String::from_utf16_lossy(&id);
-            let provider = match id_text.split('!').next() {
-                Some(p) if !p.is_empty() => p.to_string(),
-                _ => "cloud sync".to_string(),
-            };
-            let Some(roots) = manager
-                .child(&id)?
-                .map(|key| key.child(&wide("UserSyncRoots")))
-                .transpose()?
-                .flatten()
-            else {
-                continue;
-            };
-            for user in roots.value_names()? {
-                let user_text = String::from_utf16_lossy(&user);
-                if me
-                    .as_ref()
-                    .is_some_and(|me| !me.eq_ignore_ascii_case(&user_text))
-                {
-                    continue;
-                }
-                if let Some(path) = roots.string(&user)? {
-                    let source = format!(r"{}\{user_text}", roots.name);
-                    found.configured_root(PathBuf::from(path), &provider, &source);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Google Drive for desktop's `DefaultMountPoint` (a drive letter or a folder; it may use
-    /// environment variables), from the scope that wins: override, then user, then host-wide.
-    fn google_drive_mount_point(found: &mut Found) -> Result<(), Failure> {
-        for (hive, hive_name, path) in [
-            (
-                HKEY_LOCAL_MACHINE,
-                "HKLM",
-                r"Software\Policies\Google\DriveFS",
-            ),
-            (HKEY_CURRENT_USER, "HKCU", r"Software\Google\DriveFS"),
-            (HKEY_LOCAL_MACHINE, "HKLM", r"Software\Google\DriveFS"),
-        ] {
-            let Some(key) = Key::open(hive, hive_name, &wide(path))? else {
-                continue;
-            };
-            let Some(value) = key.string(&wide("DefaultMountPoint"))? else {
-                continue;
-            };
-            let source = format!(r"{}\DefaultMountPoint", key.name);
-            let Some(value) = expand_environment(&value) else {
-                return Err(format!("{source} can't be expanded"));
-            };
-            let mount = super::google_drive_mount_point(&value.to_string_lossy());
-            found.configured_root(mount, "Google Drive", &source);
-            return Ok(());
-        }
-        Ok(())
     }
 }
 
@@ -1414,6 +1550,280 @@ mod tests {
             Path::new("")
         ));
         assert!(may_be_under(&std::env::temp_dir().join("x"), Path::new("")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_on_the_resolved_part_of_a_root_may_lead_into_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Canonical, so the temp folder's own path has no link in it (macOS: `/var`).
+        let base = paths::resolve(tmp.path()).unwrap();
+        let home = base.join("home");
+        let other = base.join("other");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, base.join("link")).unwrap();
+        assert!(!may_be_under(&other.join("missing/OneDrive"), &home));
+        assert!(may_be_under(&home.join("missing/OneDrive"), &home));
+        // Same folder, reached through a link: a doubt.
+        assert!(may_be_under(&base.join("link/missing/OneDrive"), &home));
+    }
+
+    /// A registry in memory. Keys that exist but can't be read fail every call on them.
+    #[derive(Default)]
+    struct FakeRegistry {
+        /// Readable keys (`HKCU\…`) and their string values.
+        keys: Vec<(String, Vec<(String, String)>)>,
+        unreadable: Vec<String>,
+        /// Every key a call was made on.
+        touched: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeRegistry {
+        fn key(mut self, path: &str, values: &[(&str, &str)]) -> Self {
+            let values = values
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+            self.keys.push((path.to_string(), values));
+            self
+        }
+
+        fn unreadable(mut self, path: &str) -> Self {
+            self.unreadable.push(path.to_string());
+            self
+        }
+
+        fn look(
+            &self,
+            key: &registry_scan::KeyPath,
+        ) -> Result<Option<&[(String, String)]>, String> {
+            let path = key.display();
+            self.touched.borrow_mut().push(path.clone());
+            if self.unreadable.contains(&path) {
+                return Err(format!("{path} can't be read"));
+            }
+            let values = self.keys.iter().find(|(k, _)| *k == path);
+            let parent = self
+                .keys
+                .iter()
+                .map(|(k, _)| k)
+                .chain(&self.unreadable)
+                .any(|k| k.starts_with(&format!("{path}\\")));
+            Ok(match values {
+                Some((_, values)) => Some(values),
+                None if parent => Some(&[]),
+                None => None,
+            })
+        }
+    }
+
+    impl registry_scan::Reader for FakeRegistry {
+        fn subkeys(&self, key: &registry_scan::KeyPath) -> Result<Option<Vec<Vec<u16>>>, String> {
+            let Some(_) = self.look(key)? else {
+                return Ok(None);
+            };
+            let prefix = format!("{}\\", key.display());
+            let mut names: Vec<String> = Vec::new();
+            for path in self.keys.iter().map(|(k, _)| k).chain(&self.unreadable) {
+                if let Some(rest) = path.strip_prefix(&prefix) {
+                    let name = rest.split('\\').next().unwrap().to_string();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort();
+            Ok(Some(names.iter().map(|n| registry_scan::wide(n)).collect()))
+        }
+
+        fn value_names(
+            &self,
+            key: &registry_scan::KeyPath,
+        ) -> Result<Option<Vec<Vec<u16>>>, String> {
+            Ok(self
+                .look(key)?
+                .map(|values| values.iter().map(|(n, _)| registry_scan::wide(n)).collect()))
+        }
+
+        fn string(
+            &self,
+            key: &registry_scan::KeyPath,
+            value: &[u16],
+        ) -> Result<Option<std::ffi::OsString>, String> {
+            let name = String::from_utf16_lossy(value);
+            Ok(self.look(key)?.and_then(|values| {
+                values
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.into())
+            }))
+        }
+
+        fn expand(&self, value: &std::ffi::OsString) -> Option<std::ffi::OsString> {
+            Some(value.clone())
+        }
+    }
+
+    const ACCOUNTS: &str = r"HKCU\Software\Microsoft\OneDrive\Accounts";
+    const SYNC_ROOTS: &str =
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
+    const ME: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+
+    /// An absolute path on this OS.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\cloud\{name}")
+        } else {
+            format!("/cloud/{name}")
+        }
+    }
+
+    fn scan(registry: &FakeRegistry, me: Option<&str>) -> Found {
+        let mut found = Found::default();
+        registry_scan::cloud_roots(registry, me, &mut found);
+        found
+    }
+
+    fn root_paths(found: &Found) -> Vec<String> {
+        found
+            .roots
+            .iter()
+            .map(|r| format!("{} {}", r.provider, r.path.display()))
+            .collect()
+    }
+
+    #[test]
+    fn failing_registry_entry_does_not_hide_the_entries_after_it() {
+        let registry = FakeRegistry::default()
+            .key(
+                &format!(r"{ACCOUNTS}\Business1"),
+                &[("UserFolder", &abs("a"))],
+            )
+            .unreadable(&format!(r"{ACCOUNTS}\Business2"))
+            .key(
+                &format!(r"{ACCOUNTS}\Personal"),
+                &[("UserFolder", &abs("c"))],
+            )
+            .key(
+                &format!(r"{SYNC_ROOTS}\P!{ME}!a\UserSyncRoots"),
+                &[(ME, &abs("d"))],
+            )
+            .unreadable(&format!(r"{SYNC_ROOTS}\P!{ME}!b\UserSyncRoots"))
+            .key(
+                &format!(r"{SYNC_ROOTS}\P!{ME}!c\UserSyncRoots"),
+                &[(ME, &abs("f"))],
+            )
+            .unreadable(r"HKLM\Software\Policies\Google\DriveFS")
+            .key(
+                r"HKCU\Software\Google\DriveFS",
+                &[("DefaultMountPoint", &abs("g"))],
+            );
+        let found = scan(&registry, Some(ME));
+        assert_eq!(
+            root_paths(&found),
+            [
+                format!("OneDrive {}", abs("a")),
+                format!("OneDrive {}", abs("c")),
+                format!("P {}", abs("d")),
+                format!("P {}", abs("f")),
+                format!("Google Drive {}", abs("g")),
+            ]
+        );
+        assert_eq!(found.problems.len(), 3, "{:?}", found.problems);
+    }
+
+    #[test]
+    fn failing_registry_entry_of_this_user_blocks() {
+        let account = FakeRegistry::default().unreadable(&format!(r"{ACCOUNTS}\Personal"));
+        let accounts = FakeRegistry::default().unreadable(ACCOUNTS);
+        let sync_root =
+            FakeRegistry::default().unreadable(&format!(r"{SYNC_ROOTS}\P!{ME}!a\UserSyncRoots"));
+        let value = FakeRegistry::default()
+            .key(
+                &format!(r"{SYNC_ROOTS}\P!{ME}!a\UserSyncRoots"),
+                &[(ME, "x")],
+            )
+            .unreadable(&format!(r"{SYNC_ROOTS}\P!{ME}!a\UserSyncRoots"));
+        let unnamed_owner =
+            FakeRegistry::default().unreadable(&format!(r"{SYNC_ROOTS}\Odd\UserSyncRoots"));
+        for (case, registry, me) in [
+            ("account", &account, Some(ME)),
+            ("accounts", &accounts, Some(ME)),
+            ("sync root", &sync_root, Some(ME)),
+            ("sync root value", &value, Some(ME)),
+            ("owner unknown", &unnamed_owner, Some(ME)),
+            ("this user unknown", &sync_root, None),
+        ] {
+            let found = scan(registry, me);
+            assert!(found.blocking.is_some(), "{case}: {:?}", found.problems);
+        }
+        // Detection turns it into a failure for every path.
+        let env = scan(&account, Some(ME)).into_env(false, Path::new(""));
+        assert!(env.root_failure().is_some());
+        assert!(matches!(
+            classify(&std::env::temp_dir(), &env),
+            Location::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn other_users_sync_roots_are_never_opened() {
+        let theirs = format!(r"{SYNC_ROOTS}\P!{OTHER}!a\UserSyncRoots");
+        let registry = FakeRegistry::default()
+            .unreadable(&format!(r"{SYNC_ROOTS}\P!{OTHER}!b\UserSyncRoots"))
+            .key(&theirs, &[(OTHER, &abs("theirs"))])
+            .key(
+                &format!(r"{SYNC_ROOTS}\P!{}!a\UserSyncRoots", ME.to_lowercase()),
+                &[(ME, &abs("mine")), (OTHER, &abs("not mine"))],
+            )
+            .unreadable(r"HKLM\Software\Policies\Google\DriveFS");
+        let found = scan(&registry, Some(ME));
+        assert_eq!(found.blocking, None, "{:?}", found.problems);
+        assert_eq!(root_paths(&found), [format!("P {}", abs("mine"))]);
+        // Only the Google Drive policy key failed: a problem, not a block.
+        assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+        let touched = registry.touched.borrow();
+        assert!(!touched.iter().any(|k| k.contains(OTHER)), "{touched:?}");
+    }
+
+    #[test]
+    fn empty_registry_strings_are_skipped_silently() {
+        let registry = FakeRegistry::default()
+            .key(&format!(r"{ACCOUNTS}\Personal"), &[("UserFolder", "")])
+            .key(
+                &format!(r"{SYNC_ROOTS}\P!{ME}!a\UserSyncRoots"),
+                &[(ME, "")],
+            )
+            .key(
+                r"HKLM\Software\Policies\Google\DriveFS",
+                &[("DefaultMountPoint", "")],
+            )
+            .key(
+                r"HKCU\Software\Google\DriveFS",
+                &[("DefaultMountPoint", "relative")],
+            );
+        let found = scan(&registry, Some(ME));
+        assert!(found.roots.is_empty());
+        // The empty override is no setting: the user scope wins, and its value is refused.
+        assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+        assert!(found.problems[0].contains("not an absolute path"));
+        assert_eq!(found.blocking, None);
+    }
+
+    #[test]
+    fn sync_root_owner_is_the_sid_in_the_key_name() {
+        assert_eq!(
+            registry_scan::sync_root_owner(&format!("P!{ME}!a")),
+            Some(ME)
+        );
+        assert_eq!(
+            registry_scan::sync_root_owner("P!s-1-5-18!a"),
+            Some("s-1-5-18")
+        );
+        assert_eq!(registry_scan::sync_root_owner("P!account"), None);
+        assert_eq!(registry_scan::sync_root_owner("Odd"), None);
     }
 
     #[cfg(unix)]
