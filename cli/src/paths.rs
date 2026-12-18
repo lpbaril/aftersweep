@@ -301,6 +301,95 @@ pub fn dir_size_and_files(
     (size, files.unwrap_or_default())
 }
 
+/// What [`search_tree`] should do with an entry, given its name and depth (1 for the entries
+/// directly in the folder searched).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visit {
+    /// Report it in [`TreeSearch::found`]; a folder is not entered.
+    Found,
+    /// Neither report nor enter it.
+    Skip,
+    /// Treat it like any other entry: enter it when it is a folder on the same volume.
+    Walk,
+}
+
+/// What [`search_tree`] met. Nothing it could not look at is left out silently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeSearch {
+    /// Entries `visit` reported.
+    pub found: Vec<PathBuf>,
+    /// Links and reparse points met (never followed).
+    pub links: Vec<PathBuf>,
+    /// Folders and entries that could not be read; what is in them was not searched.
+    pub unreadable: Vec<PathBuf>,
+    /// Folders not entered because they are `max_depth` levels below the top.
+    pub too_deep: Vec<PathBuf>,
+}
+
+/// Looks at the name of every entry under the folder `path`, by the rules of [`dir_size`]: links
+/// and reparse points are never followed (they are listed in `links`), and folders on another
+/// volume are not entered. Folders `max_depth` levels down are not entered either (`too_deep`).
+/// `visit` decides, by name and depth, what is reported and what is not entered. When `path` is
+/// not a folder that can be listed, it is in `unreadable`.
+pub fn search_tree(
+    path: &Path,
+    max_depth: usize,
+    visit: &dyn Fn(&std::ffi::OsStr, usize) -> Visit,
+) -> TreeSearch {
+    let mut result = TreeSearch::default();
+    let volume = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !link_or_reparse(&meta) => sys::volume(path, &meta),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder")),
+        Err(e) => Err(e),
+    };
+    let Ok(volume) = volume else {
+        result.unreadable.push(path.to_path_buf());
+        return result;
+    };
+    let mut pending = vec![(path.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            result.unreadable.push(dir);
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                // The listing broke off: what is left of this folder is not known.
+                result.unreadable.push(dir.clone());
+                break;
+            };
+            let child = entry.path();
+            match visit(&entry.file_name(), depth + 1) {
+                Visit::Found => {
+                    result.found.push(child);
+                    continue;
+                }
+                Visit::Skip => continue,
+                Visit::Walk => {}
+            }
+            // Does not follow links: lstat on Unix, the directory listing's own data on Windows.
+            let Ok(meta) = entry.metadata() else {
+                result.unreadable.push(child);
+                continue;
+            };
+            if link_or_reparse(&meta) {
+                result.links.push(child);
+            } else if meta.is_dir() {
+                match sys::volume(&child, &meta) {
+                    Ok(v) if v == volume && depth + 1 >= max_depth => result.too_deep.push(child),
+                    Ok(v) if v == volume => pending.push((child, depth + 1)),
+                    Ok(_) => {}
+                    Err(_) => result.unreadable.push(child),
+                }
+            }
+        }
+    }
+    result.found.sort();
+    result.links.sort();
+    result.too_deep.sort();
+    result
+}
+
 /// Records `rel` (when files are being listed there) as unreadable.
 fn list_unreadable(list: &mut Option<FileList>, rel: &Option<PathBuf>) {
     if let (Some(list), Some(rel)) = (list.as_mut(), rel) {

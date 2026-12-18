@@ -93,10 +93,22 @@ pub mod codes {
     /// A folder named like build output holds files git tracks (design rule 3): it is not
     /// regenerable.
     pub const TRACKED_IN_BUILD_OUTPUT: &str = "tracked_in_build_output";
-    /// A folder with no repository of its own (a verified orphan, a task folder that is not a
-    /// clone) holds a git repository below its top: that repository's commits, stashes and
-    /// ignored files are unknown (R18b).
+    /// A git repository sits below the item's top (a `.git` there, in build output too, or a main
+    /// checkout of the scan inside it): its commits, stashes and ignored files are unknown (R18b).
+    /// The item is refused (design rule 6).
     pub const NESTED_REPOSITORY: &str = "nested_repository";
+    /// A project's own files name the item, something inside it, or a folder holding it as data
+    /// (or a link inside it leads to such data). The item is refused (design rule 6).
+    pub const PROTECTED_DATA: &str = "protected_data";
+    /// A worktree or clone has a `.gitmodules` or a gitlink (mode `160000`) in its index. The item
+    /// is refused (design rule 6).
+    pub const SUBMODULE: &str = "submodule";
+    /// A clone's git folder keeps worktree records for worktrees outside the clone. The item is
+    /// refused (design rule 6).
+    pub const SERVES_WORKTREES: &str = "serves_worktrees";
+    /// A design rule 6 check could not finish (the search for repositories inside it stopped at
+    /// its depth limit, or git could not list its gitlinks). The item is refused.
+    pub const CANNOT_CHECK: &str = "cannot_check";
 }
 
 impl Problem {
@@ -174,14 +186,20 @@ pub struct Group {
     pub total: u64,
 }
 
-/// Project data a repository's own files name, shown for information only (design rule 6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Kept data (design rule 6), shown for information only: either a candidate the scan refused
+/// (`refused` is `Some`), or a path a project's own files name that no candidate is, is inside or
+/// holds (`refused` is `None`; it may not exist on this computer, a Windows path on Unix say).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Protected {
     #[serde(serialize_with = "lossless::path")]
     pub path: PathBuf,
-    /// The files that name it.
+    /// The files that name it, or the data it is, is inside or holds (absolute). Empty for a
+    /// candidate refused only for what it holds (a nested repository, say).
     #[serde(serialize_with = "lossless::paths")]
     pub named_in: Vec<PathBuf>,
+    /// The candidate as the scan classified it; its `problems` say why it is refused
+    /// (`protected_data`, `nested_repository`, `submodule`, `serves_worktrees`, `cannot_check`).
+    pub refused: Option<Leftover>,
 }
 
 /// What one scan found. `problems` are about the scan itself (a folder that couldn't be read, a

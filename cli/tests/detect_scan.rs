@@ -539,7 +539,17 @@ fn clone_inside_a_task_folder_makes_its_history_unknown() {
     let task = dir(&fake.home().join("tkt155-w20261208-d25"));
     fs::write(task.join("notes.txt"), "notes\n").unwrap();
     fake.repo("tkt155-w20261208-d25/sub");
-    let found = detector(&fake, 8).classify(&task).expect("listed");
+    let d = detector(&fake, 8);
+    // Design rule 6: a candidate holding a repository is refused, shown under `protected`.
+    assert!(d.classify(&task).is_none());
+    let scan = d.scan();
+    assert!(find(&scan, &task).is_none());
+    let found = scan
+        .protected
+        .iter()
+        .find(|p| same(&p.path, &task))
+        .and_then(|p| p.refused.as_ref())
+        .unwrap_or_else(|| panic!("{:#?}", scan.protected));
     assert_eq!(found.kind, Kind::TaskFolder);
     // R18b: the clone may hold commits and stashes nobody has elsewhere.
     assert_eq!(found.unpushed, None);

@@ -6,6 +6,7 @@ pub mod git;
 pub mod location;
 pub mod model;
 pub mod paths;
+pub mod protect;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;

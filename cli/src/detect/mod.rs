@@ -9,8 +9,9 @@ pub mod worktrees;
 use crate::clock::Clock;
 use crate::git::{Git, GitOutput, TOO_OLD};
 use crate::location::{self, LocationEnv};
-use crate::model::{Group, Kind, Leftover, Problem, Scan, codes};
+use crate::model::{Group, Kind, Leftover, Problem, Protected, Scan, codes};
 use crate::paths::{self, Identity, SizeResult};
+use crate::protect::{self, ProjectDataGuard};
 use roots::{GitMarker, by_bytes, git_marker, is_standard_home_folder, join_rel, visible_children};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,9 @@ use worktrees::WorktreeFinder;
 
 /// Finds agent leftovers under the scan roots: linked and orphaned worktrees of the main checkouts
 /// there, task folders and task clones directly in a root, and ignored build output in idle main
-/// checkouts. It only reads. `in_use` is left unknown here (filled in by the in-use check).
+/// checkouts. Candidates that design rule 6 refuses (protected project data, what they hold) are
+/// never listed: the scan shows them under `protected`. It only reads. `in_use` is left unknown
+/// here (filled in by the in-use check).
 pub struct Detector {
     home: PathBuf,
     extra_roots: Vec<PathBuf>,
@@ -63,7 +66,9 @@ impl Detector {
     }
 
     /// Every leftover under the scan roots, one group per main checkout plus one (`project:
-    /// None`) for the rest. What the scan itself couldn't do is in `problems`.
+    /// None`) for the rest. Refused candidates are in `protected` (largest first), followed by the
+    /// paths projects' files name that no candidate is, is inside or holds. What the scan itself
+    /// couldn't do is in `problems`.
     pub fn scan(&self) -> Scan {
         let ctx = self.context();
         let mut candidates = Candidates::default();
@@ -112,9 +117,21 @@ impl Detector {
             }
         }
         let mut found = Vec::new();
+        let mut protected = Vec::new();
         for path in &candidates.paths {
-            found.extend(self.classify_in(&ctx, path));
+            match self.classify_in(&ctx, path) {
+                Some(Found::Listed(item)) => found.push(item),
+                Some(Found::Refused(kept)) => protected.push(kept),
+                None => {}
+            }
         }
+        protected.sort_by(|a, b| {
+            let size = |p: &Protected| p.refused.as_ref().and_then(|i| i.size).unwrap_or(0);
+            size(b)
+                .cmp(&size(a))
+                .then_with(|| by_bytes(&a.path, &b.path))
+        });
+        protected.extend(ctx.guard.untouched(&ctx.touched.borrow()));
         for problem in ctx.finder.problems() {
             ctx.problems.add(problem);
         }
@@ -153,21 +170,40 @@ impl Detector {
         });
         Scan {
             groups,
-            protected: Vec::new(),
+            protected,
             problems: ctx.problems.into_vec(),
         }
     }
 
     /// The leftover at `path`, exactly as [`scan`](Detector::scan) would list it (the same checks,
-    /// run again for this one path), or `None` when the scan wouldn't list it. A link or reparse
-    /// point is never one.
+    /// run again for this one path), or `None` when the scan wouldn't list it: also when design
+    /// rule 6 refuses it. A link or reparse point is never one.
     pub fn classify(&self, path: &Path) -> Option<Leftover> {
         if paths::is_link_or_reparse(path).unwrap_or(true) {
             return None;
         }
         let path = paths::resolve(path).ok()?;
         let ctx = self.context();
-        self.classify_in(&ctx, &path)
+        match self.classify_in(&ctx, &path)? {
+            Found::Listed(item) => Some(item),
+            Found::Refused(_) => None,
+        }
+    }
+
+    /// True when the scan would show `path` as protected: a candidate design rule 6 refuses, or,
+    /// for any other path, one that a project's own files name, is inside such a path or holds
+    /// one. A candidate uses its own main checkout for R22, as the listing does, so the two always
+    /// agree.
+    pub fn is_protected(&self, path: &Path) -> bool {
+        let ctx = self.context();
+        let resolved = paths::resolve(path).ok();
+        if !paths::is_link_or_reparse(path).unwrap_or(true)
+            && let Some(real) = &resolved
+            && let Some(found) = self.classify_in(&ctx, real)
+        {
+            return matches!(found, Found::Refused(_));
+        }
+        ctx.guard.is_protected(path) || resolved.is_some_and(|r| ctx.guard.is_protected(&r))
     }
 
     /// The home folder with links resolved; as given (and a problem) when that fails.
@@ -218,10 +254,12 @@ impl Detector {
             .iter()
             .flat_map(|h| Identity::of(&join_rel(&home, h)).ok())
             .collect();
-        let finder = WorktreeFinder::new(
-            self.git.clone(),
-            repos.iter().map(|(_, r)| r.clone()).collect(),
-        );
+        let repo_paths: Vec<PathBuf> = repos.iter().map(|(_, r)| r.clone()).collect();
+        let guard = ProjectDataGuard::read(&home, &repo_paths);
+        for problem in guard.problems() {
+            problems.add(problem.clone());
+        }
+        let finder = WorktreeFinder::new(self.git.clone(), repo_paths);
         Context {
             home_id: Identity::of(&home).ok(),
             home,
@@ -232,13 +270,32 @@ impl Detector {
             repos,
             finder,
             newest: RefCell::new(HashMap::new()),
+            guard,
+            touched: RefCell::new(HashSet::new()),
             problems,
         }
     }
 
+    /// A candidate (see [`classify_raw`](Detector::classify_raw)) and what design rule 6 says
+    /// about it: listed, or refused. Shared by `scan`, `classify` and `is_protected`.
+    fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Found> {
+        let mut item = self.classify_raw(ctx, path)?;
+        let verdict = protect::check_candidate(&ctx.guard, &self.git, ctx.finder.gate(), &mut item);
+        ctx.touched.borrow_mut().extend(verdict.touched);
+        Some(if verdict.refused {
+            Found::Refused(Protected {
+                path: item.path.clone(),
+                named_in: verdict.named_in,
+                refused: Some(item),
+            })
+        } else {
+            Found::Listed(item)
+        })
+    }
+
     /// Port of Swift's `classifyItem`, for a path with links resolved. Every item gets its
-    /// location.
-    fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Leftover> {
+    /// location. Design rule 6 is not applied here.
+    fn classify_raw(&self, ctx: &Context, path: &Path) -> Option<Leftover> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return None,
@@ -323,7 +380,17 @@ pub(crate) struct Context {
     finder: WorktreeFinder,
     /// Each main checkout's newest change, found once.
     newest: RefCell<HashMap<PathBuf, Result<SystemTime, Problem>>>,
+    /// The paths the main checkouts' own files name (design rule 6).
+    guard: ProjectDataGuard,
+    /// Which of the guard's paths a candidate was, was inside or held.
+    touched: RefCell<HashSet<usize>>,
     problems: Problems,
+}
+
+/// A candidate, listed or refused by design rule 6.
+enum Found {
+    Listed(Leftover),
+    Refused(Protected),
 }
 
 impl Context {

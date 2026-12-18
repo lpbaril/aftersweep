@@ -32,6 +32,21 @@ A Swift test that cannot apply off the Mac is listed here with one line saying w
 | `testGroupsAreOnePerProjectPlusHomeFolder` | `detect_scan::groups_are_one_per_project_plus_home_folder` | ported (groups carry `project`, not a title) |
 | `testFolderWithAgentMarkerIsNeverAScanRoot` | `detect_scan::folder_with_agent_marker_is_never_a_scan_root` | ported |
 | `testTaskCloneReportsLocalCommitsAndStash` | `detect_scan::task_clone_reports_local_commits_and_stash` | ported |
+| `testGitignoreCommentAndDocsProtectEvalData` | `protect::gitignore_comment_and_docs_protect_eval_data` | ported |
+| `testProtectedTaskFolderMovesToProtected` | `protect::protected_task_folder_moves_to_protected` | ported (`Scan.protected` holds the refused item in `refused`) |
+| `testBareHomeIsNotProtected` | `protect::bare_home_is_not_protected` | ported |
+| `testFolderInsideProtectedPathIsProtected` | `protect::folder_inside_protected_path_is_protected` | ported |
+| `testFolderContainingProtectedPathIsProtected` | `protect::folder_containing_protected_path_is_protected` | ported; on a case-sensitive file system the differently cased name is another folder, so the test checks that it stays listed and the named path is shown on its own |
+| `testReadLimits` | `protect::read_limits` | ported |
+| `testEvalNotesAreReadBeforeManyDocs` | `protect::eval_notes_are_read_before_many_docs` | ported |
+| `testWorktreeIsListedWhenDocsNameTheProjectRoot` | `protect::worktree_is_listed_when_docs_name_the_project_root` | ported |
+| `testWorktreeIsListedWhenDocsNameTheProjectsParentFolder` | `protect::worktree_is_listed_when_docs_name_the_projects_parent_folder` | ported |
+| `testWorktreeNamedDirectlyStaysProtected` | `protect::worktree_named_directly_stays_protected` | ported |
+| `testDataInsideProjectStillProtectsWorktreesInsideIt` | `protect::data_inside_project_still_protects_worktrees_inside_it` | ported |
+| `testHomeFolderCandidateInsideNamedPathStaysProtected` | `protect::home_folder_candidate_inside_named_path_stays_protected` | ported |
+| `testTaskCloneNamedByAnotherProjectStaysProtected` | `protect::task_clone_named_by_another_project_stays_protected` | ported |
+| `testOtherProjectNamingTheRootStillProtectsWorktrees` | `protect::other_project_naming_the_root_still_protects_worktrees` | ported |
+| `testIsProtectedAgreesWithListingForProjectRootNamed` | `protect::is_protected_agrees_with_listing_for_project_root_named` | ported (`Detector::is_protected` against `scan`; Rust has no batch `classify([url])`, so `classify` is checked per path) |
 | `testWorktreeChangedTodayOrWithProcessInsideIsInUse`, `testLsofThatHangsOrFailsMeansUnknownNotIdle` | — | come with the in-use check (Task 8); the scan leaves `in_use` unknown |
 
 ## Worktrees and uncommitted work (`detect/`, design rules 2 and 3)
@@ -123,3 +138,35 @@ Differences from Swift, all in the safe direction or new:
 | `detect_scan::unreadable_folder_is_a_problem_and_scan_continues` | Unix: `chmod 000`. Windows: a deny ACE for Everyone on listing the folder (`icacls /deny *S-1-1-0:(RD)`), removed again by the test; written but not yet run (only CI runs it). Skipped where the user can read it anyway (root). |
 | `detect_scan::task_folder_with_an_unreadable_entry_has_unknown_size_and_files` | Unix only (`chmod 000`); the Windows ACL path is covered by the test above. |
 | `detect_scan::large_regenerable_folder_size_is_reported` | all; 10,000 files of 10 bytes, under 30 s including making them. Not yet run on Windows (only CI). |
+
+## Protected project data (`protect.rs`, design rule 6)
+
+Port of `Sources/AftersweepCore/ProjectDataGuard.swift`. Kept exactly as Swift has them:
+- Limits: 200 files read per project (`maxFilesPerProject`, line 9), the first 512 KB of each (`maxBytesPerFile`, line 10), read as UTF-8 with invalid bytes replaced (`readText`, lines 148-156: regular files only, never through a link).
+- File order (`projectTexts`, lines 106-128, order at 112-121): `.gitignore`, top-level names starting `README` (sorted), `AGENTS.md`, `CLAUDE.md`, `eval/**/*.md`, `eval/*.toml` (top level), `docs/**/*.md`, each once; only files actually read count toward the 200.
+- Markdown walk (`markdownFiles`, lines 131-146): skips `node_modules`, `.git`, `target`, `build`, `dist`, `.venv` (line 11) and hidden folders, never follows links, takes `.md` in any case, stops once more than 5,000 are found (line 143), then sorts.
+- Parsing (lines 160-200): unquoted paths end at whitespace or `` ` " ' ( ) [ ] , ; | ``; a path doesn't start right after a letter, digit, `/ ~ _ - . > <`; a name holding `<`, `{` or `*` ends it, as do `.` and `..`; trailing `.,:;!?` is punctuation and ends it; a bare home names nothing.
+- R22 (`namedIn`, lines 62-102): a named path that is a candidate's own main checkout or a folder above it doesn't protect what is strictly inside, through files of that same checkout. Another project's files, equality and "holds" always protect. Files that name a path are sorted by file, then project.
+
+Added (design rule 6), parsed as text on every system:
+- Path forms: `~/…`, `<home>/…`, `$HOME/…`, `${HOME}/…`, `%USERPROFILE%\…` (or `/`, name in any ASCII case), absolute POSIX paths (not after `:`, so URLs are not paths), Windows drive paths (`D:\…`, `D:/…`) and UNC paths (`\\server\share\…`, at least one name after the share). A path right after `"`, `'` or `` ` `` runs to the same quote on that line (at most 4,096 characters), so it can hold spaces; with no closing quote it ends as an unquoted one would. Home forms are joined onto the home folder (links resolved); a Windows path on Unix is kept as written: it never matches anything but is still shown.
+- Paths are compared by identity (device and inode, volume and file ID), for the path as named and with links resolved, and for each existing folder above it. Below the deepest part that exists, names are compared by that folder's own case rules (`paths::dir_is_case_sensitive`; when those can't be read, without case, which only protects more, and the scan says so with `cannot_check`). Never as lowercased path strings. UNC paths are never looked up (that would reach the network); they are compared to other UNC paths by name, without case.
+- What can't be read (a doc folder, a regular file that fails to open or read) is a scan problem `cannot_check`; Swift skipped it silently. A missing file, a link or something that isn't a regular file is skipped as in Swift.
+
+"Is, is inside or holds": a candidate is protected when it is a named path, is inside one, or holds one. "Holds" includes a link inside the candidate: the walk never follows links and never enters another volume, but every link met is resolved and checked, and a link leading to named data (or into it, or to a folder holding it) refuses the candidate with `protected_data`. The link itself is protected data, and removing the candidate would remove it, so the candidate is refused, not just the link.
+
+Refused candidates leave their group and go to `Scan.protected`, with `refused` holding the item as classified and its problems saying why; `named_in` lists the naming files (absolute), empty for refusals for what it holds. They are sorted by size, largest first. Named paths that no candidate is, is inside or holds follow, with `refused` `None`, sorted by path. `classify` returns `None` for a refused candidate and `Detector::is_protected` says `true`; both use the same checks as `scan` (they run in `classify_in`).
+
+Problem codes added (`model::codes`), each refusing the candidate:
+
+| Code | When |
+| --- | --- |
+| `protected_data` | a project's files name it, something in it or a folder holding it; or a link in it leads to such data |
+| `nested_repository` | a `.git` (any case) is below its top, in build output too (a worktree's, clone's or orphan's own top-level `.git` is its own); was a flag on task folders and orphans (R18b), now also refuses. For task folders, orphans and build output `unpushed`, `has_stash` and `ignored_other` become `None` |
+| `submodule` | a worktree or task clone has `.gitmodules` at its top or a gitlink (mode `160000`) in `ls-files --stage` |
+| `serves_worktrees` | a task clone's `.git/worktrees/<id>/gitdir` points outside the clone, or can't be read |
+| `cannot_check` | the search for repositories stopped at `NESTED_SEARCH_DEPTH` (64 levels), git couldn't list gitlinks, or `.gitmodules` / `.git/worktrees` couldn't be examined |
+
+The repository search walks every candidate, build output included, once. Entries it can't read add `unreadable_entries` (if not already there) but don't refuse the candidate by themselves: Task 6 already makes sizes and history unknown for those, and removal re-checks.
+
+Residuals: a named path on a slow or automounted volume is looked up (`lstat`) when the guard is read, as Swift's `realpath` did. The guard is read once per scan, `classify` or `is_protected` call.
