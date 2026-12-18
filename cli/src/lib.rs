@@ -1,5 +1,7 @@
 //! Core of the `aftersweep` command line: read-only scanning of agent leftovers.
 
+pub mod git;
+
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 

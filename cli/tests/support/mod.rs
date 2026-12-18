@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
@@ -22,6 +22,11 @@ impl FakeHome {
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
         FakeHome { dir, git_config }
+    }
+
+    /// The temp folder that holds the fake home; for test files that must sit outside it.
+    pub fn root(&self) -> PathBuf {
+        self.dir.path().to_path_buf()
     }
 
     /// The fake home folder (inside the temp folder).
@@ -67,8 +72,30 @@ impl FakeHome {
         filetime::set_file_times(path, time, time).unwrap();
     }
 
-    fn git(&self, dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
+    /// Runs the plain test git (fixed identity, empty global and system config) and checks it succeeded.
+    pub fn git(&self, dir: &Path, args: &[&str]) {
+        let output = self.git_unchecked(dir, args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Like `git`, returning its standard output with surrounding whitespace removed.
+    pub fn git_stdout(&self, dir: &Path, args: &[&str]) -> String {
+        let output = self.git_unchecked(dir, args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Runs the plain test git without checking the result: the control runs of the hardening tests.
+    pub fn git_unchecked(&self, dir: &Path, args: &[&str]) -> Output {
+        Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -79,11 +106,11 @@ impl FakeHome {
             .env("GIT_COMMITTER_NAME", "Test Author")
             .env("GIT_COMMITTER_EMAIL", "author@example.com")
             .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .expect("run git")
+    }
+
+    /// The empty file used as the test git's global and system config.
+    pub fn git_config(&self) -> &Path {
+        &self.git_config
     }
 }
