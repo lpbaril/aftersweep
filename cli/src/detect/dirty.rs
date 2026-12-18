@@ -207,15 +207,17 @@ fn unpushed(
 /// The newest reflog messages that show git itself set a remote-tracking ref from the remote.
 const REMOTE_REF_UPDATES: [&str; 5] = ["fetch", "pull", "push", "clone", "update by push"];
 
-/// R16b: every ref under `refs/remotes/<name>/` of the `remotes` used that has a reflog (in the
-/// common git folder, read directly: no git command, no `rev-parse`) must have been last set by a
-/// fetch, pull, push or clone: a ref moved with `update-ref` (empty or custom message) is an
-/// `unverified_remote_ref` problem, as is a reflog that can't be read or parsed, or whose newest
-/// entry doesn't set the ref to what it holds now (R16c: changed by hand). A ref with no
-/// reflog at all is accepted: `clone` writes remote-tracking refs to `packed-refs` without one,
-/// and reftable repositories keep none. A symbolic ref must point inside those same refs. Known
-/// limits: a reflog deleted after `update-ref`, or a forged message (`update-ref -m fetch`), is
-/// not caught; proving a push would need the network, which the scan never uses.
+/// R16b-d: every ref under `refs/remotes/<name>/` of the `remotes` used that has a reflog must have
+/// been last set by a fetch, pull, push or clone, to what it holds now: a ref moved with
+/// `update-ref` (empty or custom message), a ref changed by hand after its newest entry (R16c), or
+/// a reflog that can't be read or parsed is an `unverified_remote_ref` problem. A ref with no
+/// reflog at all is accepted: `clone` writes remote-tracking refs to `packed-refs` without one.
+/// With the files ref store the log is read directly from the common git folder (no git command);
+/// with reftable (R16d), which keeps reflogs inside the table, the newest entry is asked of git;
+/// any other ref store refuses. A symbolic ref must point inside those same refs. Known limits: a
+/// ref whose reflog was deleted, or that was created with `core.logAllRefUpdates=false` or by
+/// writing a ref file directly, is accepted, and a forged message (`update-ref -m fetch`) is not
+/// caught; proving a push would need the network, which the scan never uses.
 fn verify_remote_refs(
     git: &Git,
     dir: &Path,
@@ -223,6 +225,21 @@ fn verify_remote_refs(
     remotes: &[&String],
     f: &mut WorkFacts,
 ) -> Result<(), TimedOut> {
+    let reftable = match info.ref_storage.as_deref() {
+        None | Some("files") => false,
+        Some("reftable") => true,
+        Some(other) => {
+            f.problems.push(Problem::new(
+                codes::UNVERIFIED_REMOTE_REF,
+                format!(
+                    "the repository keeps its refs in a format not known here \
+                     (extensions.refStorage = {other}), so its remote-tracking refs can't be \
+                     checked; unpushed commits may be missed; ask the user"
+                ),
+            ));
+            return Ok(());
+        }
+    };
     let patterns: Vec<String> = remotes
         .iter()
         .map(|r| format!("refs/remotes/{r}"))
@@ -248,11 +265,13 @@ fn verify_remote_refs(
             return Ok(());
         };
         let name_text = String::from_utf8_lossy(name);
-        let trusted = if symref.is_empty() {
-            reflog_from_remote(&info.common_dir, name, object)
-        } else {
+        let trusted = if !symref.is_empty() {
             let target = String::from_utf8_lossy(symref);
             prefixes.iter().any(|p| target.starts_with(p.as_str()))
+        } else if reftable {
+            reftable_reflog_from_remote(git, dir, name, object, f)?
+        } else {
+            reflog_from_remote(&info.common_dir, name, object)
         };
         if !trusted {
             f.problems.push(Problem::new(
@@ -268,9 +287,23 @@ fn verify_remote_refs(
     Ok(())
 }
 
-/// True when `<common>/logs/<name>` doesn't exist, or its newest entry was written by git talking
-/// to the remote and sets the ref to `object`, what it holds now (R16c). Reads at most the last
-/// 64 KiB; a log that can't be read or parsed is false.
+/// True when a reflog entry setting a ref to `new` with `message` was written by git talking to
+/// the remote, and the ref still holds that value (`object`).
+fn entry_from_remote(new: &[u8], message: &[u8], object: &[u8]) -> bool {
+    is_object_id(new)
+        && new == object
+        && REMOTE_REF_UPDATES
+            .iter()
+            .any(|m| message.starts_with(m.as_bytes()))
+}
+
+fn is_object_id(field: &[u8]) -> bool {
+    matches!(field.len(), 40 | 64) && field.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// True when `<common>/logs/<name>` doesn't exist, or its newest entry passes
+/// [`entry_from_remote`]. Reads at most the last 64 KiB; a log that can't be read or parsed is
+/// false.
 fn reflog_from_remote(common_dir: &Path, name: &[u8], object: &[u8]) -> bool {
     let tail = match read_file_tail(
         &common_dir.join("logs").join(path_from_git(name)),
@@ -287,16 +320,53 @@ fn reflog_from_remote(common_dir: &Path, name: &[u8], object: &[u8]) -> bool {
         Some(tab) => (&last[..tab], &last[tab + 1..]),
         None => (last, &b""[..]),
     };
-    let is_id = |f: &[u8]| matches!(f.len(), 40 | 64) && f.iter().all(u8::is_ascii_hexdigit);
     let mut fields = head.split(|b| *b == b' ');
-    let old_is_id = fields.next().is_some_and(is_id);
-    let new = fields.next();
+    let old_is_id = fields.next().is_some_and(is_object_id);
     old_is_id
-        && new.is_some_and(is_id)
-        && new == Some(object)
-        && REMOTE_REF_UPDATES
-            .iter()
-            .any(|m| message.starts_with(m.as_bytes()))
+        && fields
+            .next()
+            .is_some_and(|new| entry_from_remote(new, message, object))
+}
+
+/// [`reflog_from_remote`] for a reftable repository: the ref's newest reflog entry, asked of git
+/// (`log -g -1`: names only, no pager, no signature check, no diff). No entry is accepted; a git
+/// run that fails or prints something not understood is false.
+fn reftable_reflog_from_remote(
+    git: &Git,
+    dir: &Path,
+    name: &[u8],
+    object: &[u8],
+    f: &mut WorkFacts,
+) -> Result<bool, TimedOut> {
+    let refname = path_from_git(name);
+    let args = [
+        OsStr::new("log"),
+        OsStr::new("-g"),
+        OsStr::new("-1"),
+        OsStr::new("--no-show-signature"),
+        OsStr::new("--no-ext-diff"),
+        OsStr::new("--no-textconv"),
+        OsStr::new("--format=%H%x00%gs"),
+        refname.as_os_str(),
+        OsStr::new("--"),
+    ];
+    let out = git.run(&args, dir);
+    if out.timed_out {
+        f.problems.push(git_failed("log -g", &out));
+        return Err(TimedOut);
+    }
+    if !out.ok() {
+        return Ok(false);
+    }
+    let text = out.out.strip_suffix(b"\n").unwrap_or(&out.out);
+    if text.is_empty() {
+        return Ok(true);
+    }
+    let Some(nul) = text.iter().position(|b| *b == 0) else {
+        return Ok(false);
+    };
+    let (new, message) = (&text[..nul], &text[nul + 1..]);
+    Ok(!message.contains(&b'\n') && entry_from_remote(new, message, object))
 }
 
 /// What is read about the repository before anything else runs.
@@ -307,6 +377,8 @@ struct RepoInfo {
     common_dir: PathBuf,
     /// Remotes configured (locally or for this worktree) with a non-empty `url`.
     remotes: Vec<String>,
+    /// `extensions.refStorage`, lowercased: `None` for the default files store.
+    ref_storage: Option<String>,
     /// Why `status` and the stash listing must not run here, if they must not.
     block: Option<Problem>,
     /// Settings that can hide new files from git (design rule 2).
@@ -395,6 +467,10 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
         block = config_programs(&entries).err();
     }
     let remotes = configured_remotes(&entries);
+    let ref_storage = entries
+        .iter()
+        .rfind(|e| e.key.eq_ignore_ascii_case("extensions.refstorage"))
+        .map(|e| e.value.as_deref().unwrap_or("").to_ascii_lowercase());
     let mut hidden = hiding_settings(&entries);
 
     // `--attr-source` keeps `.gitattributes` out, but git always reads `info/attributes` in the
@@ -456,6 +532,7 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
         git_dir,
         common_dir,
         remotes,
+        ref_storage,
         block,
         hidden,
     })
@@ -542,10 +619,11 @@ fn info_exclude(file: &Path) -> Option<Problem> {
             ));
         }
     };
-    let has_rule = text.split(|b| *b == b'\n').any(|line| {
-        let line = line.trim_ascii();
-        !line.is_empty() && !line.starts_with(b"#")
-    });
+    // As git reads it: `#` starts a comment only in the first column (`  #x` is a pattern), and
+    // only a line of nothing but spaces is blank. Anything else (a tab, a CR) counts as a rule.
+    let has_rule = text
+        .split(|b| *b == b'\n')
+        .any(|line| !line.iter().all(|b| *b == b' ') && !line.starts_with(b"#"));
     has_rule.then(|| {
         Problem::new(
             codes::HIDDEN_BY_SETTINGS,

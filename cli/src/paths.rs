@@ -272,122 +272,132 @@ pub struct SizeResult {
 /// once per name, as in the Mac app. An entry that can't be read goes into `unreadable` and the walk
 /// goes on; a `path` that can't be read is the only entry there, with 0 bytes.
 pub fn dir_size(path: &Path) -> SizeResult {
+    walk(path, None).0
+}
+
+/// What [`dir_size_and_files`] listed, relative to the folder it was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileList {
+    /// Every file, plus every link, reparse point and entry on another volume (listed as itself,
+    /// never followed or entered).
+    pub files: Vec<PathBuf>,
+    /// What could not be read outside the folders left out; its contents are not in `files`. The
+    /// empty path means the folder itself.
+    pub unreadable: Vec<PathBuf>,
+}
+
+/// [`dir_size`], and in the same walk every file under the folder `path`, by the same rules: links
+/// and reparse points are never followed, and folders on another volume are not entered (both are
+/// listed as entries themselves). Folders for which `skip_folder` says true (given the folder's
+/// name) are counted in the size but nothing in them is listed. Empty folders list nothing.
+pub fn dir_size_and_files(
+    path: &Path,
+    skip_folder: &dyn Fn(&std::ffi::OsStr) -> bool,
+) -> (SizeResult, FileList) {
+    let (size, files) = walk(path, Some(skip_folder));
+    (size, files.unwrap_or_default())
+}
+
+/// Records `rel` (when files are being listed there) as unreadable.
+fn list_unreadable(list: &mut Option<FileList>, rel: &Option<PathBuf>) {
+    if let (Some(list), Some(rel)) = (list.as_mut(), rel) {
+        list.unreadable.push(rel.clone());
+    }
+}
+
+/// Records `rel` (when files are being listed there) as a file.
+fn list_file(list: &mut Option<FileList>, rel: &Option<PathBuf>) {
+    if let (Some(list), Some(rel)) = (list.as_mut(), rel) {
+        list.files.push(rel.clone());
+    }
+}
+
+/// The walk behind [`dir_size`] and [`dir_size_and_files`]; files are listed only when `listing`
+/// is given, and only outside the folders it leaves out.
+fn walk(
+    path: &Path,
+    listing: Option<&dyn Fn(&std::ffi::OsStr) -> bool>,
+) -> (SizeResult, Option<FileList>) {
     let mut result = SizeResult::default();
+    let mut list = listing.map(|_| FileList::default());
+    let here = Some(PathBuf::new());
     let root = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(_) => {
             result.unreadable.push(path.to_path_buf());
-            return result;
+            list_unreadable(&mut list, &here);
+            return (result, list);
         }
     };
     note_modified(&mut result, &root);
     if link_or_reparse(&root) {
         result.skipped.push(path.to_path_buf());
-        return result;
+        return (result, list);
     }
     if !root.is_dir() {
         result.bytes = on_disk(&root);
-        return result;
+        return (result, list);
     }
     let Ok(volume) = sys::volume(path, &root) else {
         result.unreadable.push(path.to_path_buf());
-        return result;
+        list_unreadable(&mut list, &here);
+        return (result, list);
     };
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    // Each folder, with its path relative to `path` while its files are listed.
+    let mut pending = vec![(path.to_path_buf(), here)];
+    while let Some((dir, rel)) = pending.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
+            list_unreadable(&mut list, &rel);
             result.unreadable.push(dir);
             continue;
         };
         for entry in entries {
             let Ok(entry) = entry else {
                 // The listing broke off: what is left of this folder is not known.
+                list_unreadable(&mut list, &rel);
                 result.unreadable.push(dir.clone());
                 break;
             };
             let child = entry.path();
+            let child_rel = rel.as_ref().map(|r| r.join(entry.file_name()));
             // Does not follow links: lstat on Unix, the directory listing's own data on Windows.
             let Ok(meta) = entry.metadata() else {
+                list_unreadable(&mut list, &child_rel);
                 result.unreadable.push(child);
                 continue;
             };
             note_modified(&mut result, &meta);
             if link_or_reparse(&meta) {
+                list_file(&mut list, &child_rel);
                 result.skipped.push(child);
             } else if meta.is_dir() {
                 match sys::volume(&child, &meta) {
-                    Ok(v) if v == volume => pending.push(child),
-                    Ok(_) => result.skipped.push(child),
-                    Err(_) => result.unreadable.push(child),
+                    Ok(v) if v == volume => {
+                        let skip = listing.is_some_and(|skip| skip(&entry.file_name()));
+                        pending.push((child, child_rel.filter(|_| !skip)));
+                    }
+                    Ok(_) => {
+                        list_file(&mut list, &child_rel);
+                        result.skipped.push(child);
+                    }
+                    Err(_) => {
+                        list_unreadable(&mut list, &child_rel);
+                        result.unreadable.push(child);
+                    }
                 }
             } else if sys::file_on_volume(&meta, volume) {
+                list_file(&mut list, &child_rel);
                 result.bytes = result.bytes.saturating_add(on_disk(&meta));
             } else {
+                list_file(&mut list, &child_rel);
                 result.skipped.push(child);
             }
         }
     }
-    result
-}
-
-/// What [`list_files`] found, relative to the folder it was given.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FileList {
-    /// Every file, plus every link, reparse point and entry on another volume (listed as itself,
-    /// never followed or entered).
-    pub files: Vec<PathBuf>,
-    /// What could not be read; its contents are not in `files`.
-    pub unreadable: Vec<PathBuf>,
-}
-
-/// Every file under the folder `path`, walked by [`dir_size`]'s rules: links and reparse points
-/// are never followed, and folders on another volume are not entered (both are listed as entries
-/// themselves). Folders for which `skip_folder` says true (given the folder's name) are neither
-/// entered nor listed. Empty folders list nothing.
-pub fn list_files(path: &Path, skip_folder: &dyn Fn(&std::ffi::OsStr) -> bool) -> FileList {
-    let mut result = FileList::default();
-    let volume = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !link_or_reparse(&meta) => sys::volume(path, &meta),
-        _ => Err(io::Error::other("not a folder")),
-    };
-    let Ok(volume) = volume else {
-        result.unreadable.push(PathBuf::new());
-        return result;
-    };
-    let mut pending = vec![PathBuf::new()];
-    while let Some(rel) = pending.pop() {
-        let Ok(entries) = fs::read_dir(path.join(&rel)) else {
-            result.unreadable.push(rel);
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                result.unreadable.push(rel.clone());
-                break;
-            };
-            let child = rel.join(entry.file_name());
-            let Ok(meta) = entry.metadata() else {
-                result.unreadable.push(child);
-                continue;
-            };
-            if link_or_reparse(&meta) {
-                result.files.push(child);
-            } else if meta.is_dir() {
-                if skip_folder(&entry.file_name()) {
-                    continue;
-                }
-                match sys::volume(&entry.path(), &meta) {
-                    Ok(v) if v == volume => pending.push(child),
-                    Ok(_) => result.files.push(child),
-                    Err(_) => result.unreadable.push(child),
-                }
-            } else {
-                result.files.push(child);
-            }
-        }
+    if let Some(list) = list.as_mut() {
+        list.files.sort();
     }
-    result.files.sort();
-    result
+    (result, list)
 }
 
 fn note_modified(result: &mut SizeResult, meta: &fs::Metadata) {

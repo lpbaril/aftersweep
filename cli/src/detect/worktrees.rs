@@ -265,9 +265,11 @@ impl WorktreeFinder {
                 orphan_problem(path, git_works_inside.is_some(), repo, &self.repos)
             };
             item.markers = markers(path, None);
-            measure(&mut item);
             match problem {
-                Some(problem) => item.problems.push(problem),
+                Some(problem) => {
+                    measure(&mut item);
+                    item.problems.push(problem);
+                }
                 None => {
                     // R17: a verified orphan has no repository: no commits or stashes of its own,
                     // nothing ignored, and every file in it is uncommitted work, except inside
@@ -275,9 +277,11 @@ impl WorktreeFinder {
                     item.unpushed = Some(0);
                     item.ignored_other = Some(Vec::new());
                     item.has_stash = Some(false);
-                    let files = paths::list_files(path, &|name| {
+                    // One walk gives both the size and the files.
+                    let (size, files) = paths::dir_size_and_files(path, &|name| {
                         is_rebuildable_name(name.as_encoded_bytes())
                     });
+                    measured(&mut item, size);
                     if files.unreadable.is_empty() {
                         item.dirty = Some(files.files);
                     } else if !item.has_problem(codes::UNREADABLE_ENTRIES) {
@@ -578,6 +582,11 @@ fn blank(path: &Path, kind: Kind) -> Leftover {
 /// Size and newest modification time; what couldn't be read is a problem.
 fn measure(item: &mut Leftover) {
     let size = paths::dir_size(&item.path);
+    measured(item, size);
+}
+
+/// [`measure`] with the walk already done.
+fn measured(item: &mut Leftover, size: paths::SizeResult) {
     item.modified = size.newest;
     if size.unreadable.iter().any(|p| p == &item.path) {
         item.problems.push(Problem::new(

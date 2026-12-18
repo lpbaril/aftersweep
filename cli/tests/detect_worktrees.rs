@@ -487,6 +487,15 @@ fn info_exclude_cannot_hide_new_files() {
     let item = inspect_worktree(&git(), &wt);
     assert!(item.problems.is_empty(), "{:?}", item.problems);
 
+    // `#` is a comment only in the first column: `  #x` is a pattern.
+    fs::write(repo.join(".git/info/exclude"), "  #x\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.has_problem("hidden_by_settings"),
+        "{:?}",
+        item.problems
+    );
+
     fs::write(repo.join(".git/info/exclude"), "src/new.rs\nsrc/\n").unwrap();
     let item = inspect_worktree(&git(), &wt);
     assert_eq!(item.dirty, Some(paths(&["src/new.rs"])));
@@ -613,6 +622,102 @@ fn remote_ref_from_a_real_fetch_is_trusted() {
     let item = inspect_worktree(&git(), &wt);
     assert!(item.problems.is_empty(), "{:?}", item.problems);
     assert_eq!(item.unpushed, Some(0));
+}
+
+/// A reftable repository with a pushed `main` (git keeps its reflogs inside the table), or `None`
+/// when this git can't make one.
+fn reftable_repo_with_remote(fake: &FakeHome, name: &str) -> Option<PathBuf> {
+    let repo = fake.home().join(name);
+    fs::create_dir_all(&repo).unwrap();
+    let made = fake.git_unchecked(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "--initial-branch=main",
+            "--ref-format=reftable",
+        ],
+    );
+    if !made.status.success() {
+        eprintln!("skipped: this git can't make reftable repositories");
+        return None;
+    }
+    commit_file(fake, &repo, "README.md", "fake repo\n");
+    assert!(repo.join(".git/reftable").is_dir());
+    let origin = fake.root().join(format!("{name}-origin.git"));
+    fake.git(
+        &fake.root(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    fake.git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    fake.git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    Some(repo)
+}
+
+#[test]
+fn reftable_remote_ref_moved_by_update_ref_is_not_trusted() {
+    let fake = FakeHome::new();
+    let Some(repo) = reftable_repo_with_remote(&fake, "proj") else {
+        return;
+    };
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    add_commit(&fake, "a.txt", &wt);
+    fake.git(&wt, &["update-ref", "refs/remotes/origin/x", "HEAD"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.unpushed, Some(0));
+    assert!(
+        item.has_problem("unverified_remote_ref"),
+        "{:?}",
+        item.problems
+    );
+}
+
+#[test]
+fn reftable_remote_ref_from_a_real_fetch_is_trusted() {
+    let fake = FakeHome::new();
+    let Some(repo) = reftable_repo_with_remote(&fake, "proj") else {
+        return;
+    };
+    let origin = fake.root().join("proj-origin.git");
+    let other = fake.root().join("other");
+    fake.git(
+        &fake.root(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    fake.git(&other, &["checkout", "-q", "-b", "shared"]);
+    add_commit(&fake, "c.txt", &other);
+    fake.git(&other, &["push", "-q", "origin", "shared"]);
+    fake.git(&repo, &["fetch", "-q", "origin"]);
+
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    add_commit(&fake, "local.txt", &wt);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+    assert_eq!(item.unpushed, Some(1));
+}
+
+#[test]
+fn unknown_ref_storage_is_not_trusted() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    // Written into the config file directly. Current git refuses formats it doesn't know (so
+    // every git run fails); the scan's own check refuses them too. Either way: not clean.
+    let config = repo.join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("[extensions]\n\trefStorage = tables-of-the-future\n");
+    fs::write(&config, text).unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert!(!item.problems.is_empty(), "{item:#?}");
+    assert_unknown_has_problem(&item);
 }
 
 #[test]
