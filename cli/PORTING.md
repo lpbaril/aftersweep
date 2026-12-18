@@ -14,14 +14,25 @@ A Swift test that cannot apply off the Mac is listed here with one line saying w
 | `testLinkedWorktreeIsFoundWithBranchAndUnpushedCount` | `detect_worktrees::linked_worktree_is_found_with_branch_and_unpushed_count` | ported (through `WorktreeFinder::classify` with the repos given; scan roots come with the scanner) |
 | `testDirtyFilesListsNonIgnoredChanges` | `detect_worktrees::dirty_files_lists_non_ignored_changes` | ported |
 | `testDetachedWorktreeIsMarkedDetached` | `detect_worktrees::detached_worktree_is_marked_detached` | ported |
-| `testMainCheckoutIsNeverACandidate` | `detect_worktrees::main_checkout_is_never_a_candidate` | ported (worktree level; the scan-level check comes with the scanner) |
+| `testMainCheckoutIsNeverACandidate` | `detect_worktrees::main_checkout_is_never_a_candidate`, `detect_scan::main_checkout_is_never_a_candidate` | ported (worktree level and scan level) |
 | `testOrphanFolderInWorktreesDirIsFound` | `detect_worktrees::orphan_folder_in_worktrees_dir_is_found` | ported |
-| `testWorktreeWhoseMainCheckoutIsOutsideScanRootsIsNotAnything` | `detect_worktrees::worktree_whose_main_checkout_is_outside_scan_roots_is_not_anything` | ported (worktree level) |
+| `testWorktreeWhoseMainCheckoutIsOutsideScanRootsIsNotAnything` | `detect_worktrees::worktree_whose_main_checkout_is_outside_scan_roots_is_not_anything`, `detect_scan::worktree_whose_main_checkout_is_outside_scan_roots_is_not_anything` | ported (worktree level and scan level) |
 | `testGitFailureIsReportedAsProblemNotAsClean` | `detect_worktrees::git_failure_is_reported_as_problem_not_as_clean` | ported |
 | `testSiblingWorktreeOwnFilterConfigIsHonoured` | `detect_worktrees::sibling_worktree_own_filter_config_is_honoured` | ported |
 | `testConditionalIncludeInSharedConfigIsHonoured` | `detect_worktrees::conditional_include_in_shared_config_is_honoured` | ported |
 | `testPlainIncludeIsNotInspected` | `detect_worktrees::plain_include_is_not_inspected` | ported |
 | `testIncludeOfAFifoIsRefusedWithinTheTimeout` | `detect_worktrees::include_of_a_fifo_is_refused_within_the_timeout` | ported, Unix only: Windows has no FIFO files (its named pipes live in `\\.\pipe\`, outside the file system an include path names); a git that blocks is still bounded there by the runner's timeout, covered by `git::timed_out_run_kills_the_whole_process_tree` |
+| `testTaskFolderNamePatterns` | `detect_scan::task_folder_name_patterns` | ported |
+| `testTaskFolderWithBbMarkerAndNoPatternMatches` | `detect_scan::task_folder_with_bb_marker_and_no_pattern_matches` | ported |
+| `testTaskFolderYoungerThan7DaysIsSkipped` | `detect_scan::task_folder_younger_than_7_days_is_skipped` | ported (the detector's clock is set ahead instead of ageing the folder) |
+| `testTaskFolderThatIsACloneIsTaskClone` | `detect_scan::task_folder_that_is_a_clone_is_task_clone` | ported |
+| `testIgnoredOutputInIdleMainCheckout` | `detect_scan::ignored_output_in_idle_main_checkout` | ported |
+| `testScanRootsIncludeFoldersHoldingRepos` | `detect_scan::scan_roots_include_folders_holding_repos` | ported |
+| `testAgentHistoryFoldersAreNeverCandidates` | `detect_scan::agent_history_folders_are_never_candidates` | ported (also with the history folder given as a `--root`) |
+| `testGroupsAreOnePerProjectPlusHomeFolder` | `detect_scan::groups_are_one_per_project_plus_home_folder` | ported (groups carry `project`, not a title) |
+| `testFolderWithAgentMarkerIsNeverAScanRoot` | `detect_scan::folder_with_agent_marker_is_never_a_scan_root` | ported |
+| `testTaskCloneReportsLocalCommitsAndStash` | `detect_scan::task_clone_reports_local_commits_and_stash` | ported |
+| `testWorktreeChangedTodayOrWithProcessInsideIsInUse`, `testLsofThatHangsOrFailsMeansUnknownNotIdle` | — | come with the in-use check (Task 8); the scan leaves `in_use` unknown |
 
 ## Worktrees and uncommitted work (`detect/`, design rules 2 and 3)
 
@@ -47,6 +58,11 @@ Problem codes (`model::codes`):
 | `hidden_by_settings` | an `info/exclude` with any rule (a line that is not blank or a comment, or one that can't be read), or a local or worktree `status.showUntrackedFiles` or `core.excludesFile`, can hide new files (design rule 2, R15; *new*) |
 | `unverified_remote_ref` | a remote-tracking ref used to count unpushed commits has a reflog whose newest entry was not written by a fetch, pull, push or clone, or doesn't match its current value (or can't be read), so it may not match the remote (R16b; *new*) |
 | `locked_worktree` | the linked worktree is locked (`git worktree lock`) (*new*) |
+| `unreadable_folder` | scan level: a folder the scan looks in, or a candidate, could not be read (or a main checkout's change time couldn't be read completely); leftovers in it, if any, are not listed (Review Focus 4; *new*) |
+| `root_unusable` | scan level: a `--root` that doesn't exist, isn't a folder or can't be resolved (*new*) |
+| `tracked_in_build_output` | a folder named like build output that git's ignore rules ignore holds tracked files, so it is not regenerable (design rule 3; *new*) |
+
+A scan-level problem (in `Scan.problems`, not on an item) is also made from a repository whose worktrees couldn't be listed and from build output git couldn't check; those keep the code of the underlying problem (`git_failed`, `git_too_old`, `git_unavailable`).
 
 Differences from Swift, all in the safe direction or new:
 - No list is cut to 20 names: the same complete set is used for decisions and saving (design rule 2).
@@ -84,3 +100,22 @@ Only the Google Drive admin page above was re-read while writing this; the other
 Limitations: abraunegg OneDrive accounts run with `--confdir` (its multi-account setup) keep their `config` in a folder of the user's choosing, which isn't found; only the default configuration and `~/OneDrive` are. FUSE mounts such as rclone come back `Unknown` (sshfs `Network`). Linux clients that sync into an ordinary local folder and are not listed above (Insync, pCloud sync folders, Syncthing, MEGAsync, Seafile, ownCloud) are not detected and come back `Local`.
 
 Linux file systems: when the mount table's device for a path differs from the path's own `st_dev` (a mount hidden by a later one on a parent folder, btrfs subvolumes, files on overlayfs whose `st_dev` is the lower layer's), the `statfs` magic decides too. Overlayfs (`0x794C7630`), btrfs and the other local types are on the magic's local list, so those cases stay `Local`; only a magic that isn't known (FUSE, for example) makes such a path `Unknown`.
+
+## Scan roots, task folders and build output (`detect/`, design rules 3 and 10)
+
+Differences from Swift, all in the safe direction or new:
+- The age rules use an injected `Clock` (tests set it days ahead instead of changing files' times).
+- Roots, checkouts, history folders and "a root or one of its ancestors" are compared by identity (device and inode, volume and file ID), never by path text. Standard home folders (`Applications`, `Desktop`, `Documents`, `Downloads`, `Library`, `Movies`, `Music`, `Pictures`, `Public`; on Windows also `AppData`) and history folders are matched without ASCII case, which only leaves more out. A standard home folder is never a candidate of any kind, also through `classify` (Swift only kept them out of task folders and refused them at removal).
+- `--root` folders are scanned like default roots (task folders directly in them, main checkouts within two levels); a root and every ancestor of a root are never candidates, and nothing inside a history folder is, whatever the roots. A root that doesn't resolve to a folder is `root_unusable`.
+- A folder that can't be read is a scan problem (`unreadable_folder`) and the scan goes on, instead of being skipped silently. A folder whose `.git` can't be examined is never taken for a task folder.
+- A task folder that is not a clone has no repository: like a verified orphan, `unpushed` `Some(0)`, `has_stash` `Some(false)`, `ignored_other` `Some([])`, and `dirty` lists every file (outside build output and tool caches). Swift listed none. One walk gives its size, change time and files.
+- Sizes of task folders, task clones and build output are unknown (`None`, `unreadable_entries`) when anything in them can't be read; Swift counted what it could.
+- Build output is found by its exact name on disk (`Node_Modules` is not `node_modules`, even where the file system ignores case). It is checked with `check-ignore --no-index`, then `ls-files`: a folder the ignore rules ignore but that holds tracked files is listed with `tracked_in_build_output` (plain `check-ignore` calls such a folder not ignored, which would hide it).
+- A main checkout whose change time can't be read completely (anything in it unreadable) is never called idle: its build output is not listed and the scan has `unreadable_folder`.
+- Items in a group are sorted by path bytes; groups by known total (largest first), then by project path, the home-folder group last on a tie. `total` counts known sizes only.
+
+| Test | Systems |
+| --- | --- |
+| `detect_scan::unreadable_folder_is_a_problem_and_scan_continues` | Unix: `chmod 000`. Windows: a deny ACE for Everyone on listing the folder (`icacls /deny *S-1-1-0:(RD)`), removed again by the test; written but not yet run (only CI runs it). Skipped where the user can read it anyway (root). |
+| `detect_scan::task_folder_with_an_unreadable_entry_has_unknown_size_and_files` | Unix only (`chmod 000`); the Windows ACL path is covered by the test above. |
+| `detect_scan::large_regenerable_folder_size_is_reported` | all; 10,000 files of 10 bytes, under 30 s including making them. Not yet run on Windows (only CI). |

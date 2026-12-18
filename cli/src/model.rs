@@ -83,6 +83,15 @@ pub mod codes {
     pub const UNVERIFIED_REMOTE_REF: &str = "unverified_remote_ref";
     /// The worktree is locked (`git worktree lock`): someone marked it as kept.
     pub const LOCKED_WORKTREE: &str = "locked_worktree";
+    /// A folder the scan looks in, or a candidate, could not be read: leftovers in it, if any,
+    /// are not listed. A scan-level problem.
+    pub const UNREADABLE_FOLDER: &str = "unreadable_folder";
+    /// A root given with `--root` doesn't exist, isn't a folder or can't be resolved. A
+    /// scan-level problem.
+    pub const ROOT_UNUSABLE: &str = "root_unusable";
+    /// A folder named like build output holds files git tracks (design rule 3): it is not
+    /// regenerable.
+    pub const TRACKED_IN_BUILD_OUTPUT: &str = "tracked_in_build_output";
 }
 
 impl Problem {
@@ -106,9 +115,13 @@ pub enum InUse {
 /// One leftover. Paths in `dirty` and `ignored_other` are relative to `path`. Paths serialize as
 /// [`paths::lossless`] (`{"utf8": …}` or base64 of the native bytes), so no path makes JSON fail.
 ///
-/// An orphaned worktree folder has no repository: its `unpushed` is `Some(0)` and `has_stash`
-/// `Some(false)` by construction, `ignored_other` is `Some([])` (nothing is ignored without a
-/// repository), and `dirty` lists every file in it, since nothing tracks any of them.
+/// An orphaned worktree folder and a task folder that is not a clone have no repository: their
+/// `unpushed` is `Some(0)` and `has_stash` `Some(false)` by construction, `ignored_other` is
+/// `Some([])` (nothing is ignored without a repository), and `dirty` lists every file in them
+/// (outside folders named like build output or tool caches), since nothing tracks any of them.
+///
+/// Regenerable output is ignored as a whole and holds no tracked file (else it has a problem):
+/// `unpushed` `Some(0)`, `has_stash` `Some(false)`, `dirty` and `ignored_other` `Some([])`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Leftover {
     #[serde(serialize_with = "lossless::path")]
@@ -143,6 +156,36 @@ pub struct Leftover {
     pub problems: Vec<Problem>,
 }
 
+/// Leftovers that belong to one main checkout (`project`), or to none (`None`: the home folder
+/// group). `items` are sorted by path; `total` is the sum of the sizes that are known.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Group {
+    #[serde(serialize_with = "lossless::opt_path")]
+    pub project: Option<PathBuf>,
+    pub items: Vec<Leftover>,
+    pub total: u64,
+}
+
+/// Project data a repository's own files name, shown for information only (design rule 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Protected {
+    #[serde(serialize_with = "lossless::path")]
+    pub path: PathBuf,
+    /// The files that name it.
+    #[serde(serialize_with = "lossless::paths")]
+    pub named_in: Vec<PathBuf>,
+}
+
+/// What one scan found. `problems` are about the scan itself (a folder that couldn't be read, a
+/// `--root` that can't be used, a repository whose worktrees couldn't be listed): somewhere,
+/// leftovers may be missing from `groups`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Scan {
+    pub groups: Vec<Group>,
+    pub protected: Vec<Protected>,
+    pub problems: Vec<Problem>,
+}
+
 impl Leftover {
     /// True when `problems` has one with this code.
     pub fn has_problem(&self, code: &str) -> bool {
@@ -164,6 +207,14 @@ mod lossless {
 
     pub fn opt_path<S: Serializer>(p: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
         p.as_deref().map(paths::lossless).serialize(s)
+    }
+
+    #[allow(clippy::ptr_arg)]
+    pub fn paths<S: Serializer>(p: &Vec<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+        p.iter()
+            .map(|p| paths::lossless(p))
+            .collect::<Vec<_>>()
+            .serialize(s)
     }
 
     pub fn opt_paths<S: Serializer>(p: &Option<Vec<PathBuf>>, s: S) -> Result<S::Ok, S::Error> {

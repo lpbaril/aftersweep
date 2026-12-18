@@ -1,12 +1,420 @@
 //! Finding agent leftovers (port of `AgentLeftovers.swift`). Everything here only reads.
 
 pub mod dirty;
+pub mod regenerable;
+pub mod roots;
+pub mod tasks;
 pub mod worktrees;
 
+use crate::clock::Clock;
 use crate::git::{Git, GitOutput, TOO_OLD};
-use crate::model::{Problem, codes};
+use crate::location::{self, LocationEnv};
+use crate::model::{Group, Kind, Leftover, Problem, Scan, codes};
+use crate::paths::{self, Identity, SizeResult};
+use roots::{GitMarker, by_bytes, git_marker, is_standard_home_folder, join_rel, visible_children};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fmt::Display;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tasks::is_task_folder;
+use worktrees::WorktreeFinder;
+
+/// Finds agent leftovers under the scan roots: linked and orphaned worktrees of the main checkouts
+/// there, task folders and task clones directly in a root, and ignored build output in idle main
+/// checkouts. It only reads. `in_use` is left unknown here (filled in by the in-use check).
+pub struct Detector {
+    home: PathBuf,
+    extra_roots: Vec<PathBuf>,
+    git: Git,
+    clock: Box<dyn Clock>,
+    location: LocationEnv,
+}
+
+impl Detector {
+    /// `extra_roots` are `--root` folders: scanned like the default roots, never candidates
+    /// themselves, nor are their ancestors.
+    pub fn new(
+        home: PathBuf,
+        extra_roots: Vec<PathBuf>,
+        git: Git,
+        clock: Box<dyn Clock>,
+        location: LocationEnv,
+    ) -> Detector {
+        Detector {
+            home,
+            extra_roots,
+            git,
+            clock,
+            location,
+        }
+    }
+
+    /// The home folder, each top-level home folder (not a standard one) that holds a main checkout
+    /// within two levels, and the extra roots that can be used. Checkouts, task-named folders and
+    /// folders with an agent marker are never default roots.
+    pub fn scan_roots(&self) -> Vec<PathBuf> {
+        let problems = Problems::default();
+        let home = self.resolved_home(&problems);
+        roots::find_roots(&home, &self.extra_roots, &problems)
+    }
+
+    /// Every leftover under the scan roots, one group per main checkout plus one (`project:
+    /// None`) for the rest. What the scan itself couldn't do is in `problems`.
+    pub fn scan(&self) -> Scan {
+        let ctx = self.context();
+        let mut candidates = Candidates::default();
+        for (_, repo) in &ctx.repos {
+            match ctx.finder.worktrees_of(repo) {
+                Ok(list) => list.iter().skip(1).for_each(|e| candidates.add(&e.path)),
+                Err(problem) => ctx.problems.add(Problem::new(
+                    &problem.code,
+                    format!(
+                        "the worktrees of {} could not be listed: {}",
+                        paths::display(repo),
+                        problem.text
+                    ),
+                )),
+            }
+            for dir in WORKTREE_DIRS {
+                for child in visible_children(&join_rel(repo, dir), &ctx.problems) {
+                    candidates.add(&child);
+                }
+            }
+            // Build output by its exact name on disk.
+            match fs::read_dir(repo) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) if is_regenerable_name(&entry.file_name()) => {
+                                candidates.add(&entry.path())
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                ctx.problems.unreadable(repo, &e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => ctx.problems.unreadable(repo, &e),
+            }
+        }
+        for root in &ctx.roots {
+            let at_home = *root == ctx.home;
+            for child in visible_children(root, &ctx.problems) {
+                if !(at_home && child.file_name().is_some_and(is_standard_home_folder)) {
+                    candidates.add(&child);
+                }
+            }
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        for path in &candidates.paths {
+            let Some(item) = self.classify_in(&ctx, path) else {
+                continue;
+            };
+            let total = item.size.unwrap_or(0);
+            let same_project = |g: &&mut Group| match (&g.project, &item.project) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b || same(a, b),
+                _ => false,
+            };
+            match groups.iter_mut().find(same_project) {
+                Some(group) => {
+                    group.total = group.total.saturating_add(total);
+                    group.items.push(item);
+                }
+                None => groups.push(Group {
+                    project: item.project.clone(),
+                    total,
+                    items: vec![item],
+                }),
+            }
+        }
+        for group in &mut groups {
+            group.items.sort_by(|a, b| by_bytes(&a.path, &b.path));
+        }
+        groups.sort_by(|a, b| {
+            b.total
+                .cmp(&a.total)
+                .then_with(|| match (&a.project, &b.project) {
+                    (Some(a), Some(b)) => by_bytes(a, b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+        });
+        Scan {
+            groups,
+            protected: Vec::new(),
+            problems: ctx.problems.into_vec(),
+        }
+    }
+
+    /// The leftover at `path`, exactly as [`scan`](Detector::scan) would list it (the same checks,
+    /// run again for this one path), or `None` when the scan wouldn't list it. A link or reparse
+    /// point is never one.
+    pub fn classify(&self, path: &Path) -> Option<Leftover> {
+        if paths::is_link_or_reparse(path).unwrap_or(true) {
+            return None;
+        }
+        let path = paths::resolve(path).ok()?;
+        let ctx = self.context();
+        self.classify_in(&ctx, &path)
+    }
+
+    /// The home folder with links resolved; as given (and a problem) when that fails.
+    fn resolved_home(&self, problems: &Problems) -> PathBuf {
+        match paths::resolve(&self.home) {
+            Ok(home) => home,
+            Err(e) => {
+                problems.unreadable(&self.home, &e);
+                self.home.clone()
+            }
+        }
+    }
+
+    /// Everything one scan or classification needs, found once.
+    fn context(&self) -> Context {
+        let problems = Problems::default();
+        let home = self.resolved_home(&problems);
+        let roots = roots::find_roots(&home, &self.extra_roots, &problems);
+        let mut repos: Vec<(Identity, PathBuf)> = Vec::new();
+        for root in &roots {
+            for repo in roots::repos_under(root, *root == home, &problems) {
+                match Identity::of(&repo) {
+                    Ok(id) if repos.iter().any(|(known, _)| *known == id) => {}
+                    Ok(id) => repos.push((id, repo)),
+                    Err(e) => problems.unreadable(&repo, &e),
+                }
+            }
+        }
+        let root_ids = roots.iter().flat_map(|r| Identity::of(r).ok()).collect();
+        let never = roots
+            .iter()
+            .flat_map(|r| r.ancestors())
+            .flat_map(|a| Identity::of(a).ok())
+            .collect();
+        let history = roots::HISTORY_FOLDERS
+            .iter()
+            .flat_map(|h| Identity::of(&join_rel(&home, h)).ok())
+            .collect();
+        let finder = WorktreeFinder::new(
+            self.git.clone(),
+            repos.iter().map(|(_, r)| r.clone()).collect(),
+        );
+        Context {
+            home_id: Identity::of(&home).ok(),
+            home,
+            roots,
+            root_ids,
+            never,
+            history,
+            repos,
+            finder,
+            newest: RefCell::new(HashMap::new()),
+            problems,
+        }
+    }
+
+    /// Port of Swift's `classifyItem`, for a path with links resolved. Every item gets its
+    /// location.
+    fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Leftover> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                ctx.problems.unreadable(path, &e);
+                return None;
+            }
+        }
+        match paths::is_link_or_reparse(path) {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(e) => {
+                ctx.problems.unreadable(path, &e);
+                return None;
+            }
+        }
+        if Identity::of(path).is_ok_and(|id| ctx.never.contains(&id)) || ctx.in_history(path) {
+            return None;
+        }
+        let name = path.file_name()?;
+        let parent_id = path.parent().and_then(|p| Identity::of(p).ok());
+        let at_home = parent_id.is_some() && parent_id == ctx.home_id;
+        if at_home && is_standard_home_folder(name) {
+            return None;
+        }
+        let parent_is_root = parent_id.is_some_and(|id| ctx.root_ids.contains(&id));
+        let task_kind = |kind: Kind| -> Option<Leftover> {
+            match is_task_folder(path) {
+                Ok(true) => self.task_item(ctx, path, kind),
+                Ok(false) => None,
+                Err(e) => {
+                    ctx.problems.unreadable(path, &e);
+                    None
+                }
+            }
+        };
+        let mut item = match git_marker(path) {
+            // A checkout of its own: only ever a task clone.
+            Ok(GitMarker::Folder) if parent_is_root => task_kind(Kind::TaskClone),
+            Ok(GitMarker::Folder) => None,
+            // A linked worktree, an orphan, or nothing: never a task folder.
+            Ok(GitMarker::File) => ctx.finder.classify(path),
+            Ok(GitMarker::Missing) => ctx.finder.classify(path).or_else(|| {
+                let repo = ctx
+                    .repos
+                    .iter()
+                    .find(|(id, _)| Some(*id) == parent_id)
+                    .map(|(_, repo)| repo);
+                if let Some(repo) = repo {
+                    return self.regenerable_item(ctx, path, repo);
+                }
+                if !parent_is_root || name.as_encoded_bytes().starts_with(b".") {
+                    return None;
+                }
+                task_kind(Kind::TaskFolder)
+            }),
+            Err(e) => ctx.finder.classify(path).or_else(|| {
+                ctx.problems.unreadable(path, &e);
+                None
+            }),
+        }?;
+        item.location = location::classify(&item.path, &self.location);
+        Some(item)
+    }
+}
+
+/// What one scan or classification found once: roots, main checkouts, the worktree finder, and the
+/// problems met so far.
+pub(crate) struct Context {
+    home: PathBuf,
+    home_id: Option<Identity>,
+    roots: Vec<PathBuf>,
+    root_ids: HashSet<Identity>,
+    /// The roots and all their ancestors: never candidates.
+    never: HashSet<Identity>,
+    /// The agents' history folders that exist.
+    history: HashSet<Identity>,
+    repos: Vec<(Identity, PathBuf)>,
+    finder: WorktreeFinder,
+    /// Each main checkout's newest change, found once.
+    newest: RefCell<HashMap<PathBuf, Result<SystemTime, Problem>>>,
+    problems: Problems,
+}
+
+impl Context {
+    /// True when `path` is an agent history folder or inside one (by identity, so no spelling of
+    /// the path gets around it).
+    fn in_history(&self, path: &Path) -> bool {
+        !self.history.is_empty()
+            && path
+                .ancestors()
+                .any(|a| Identity::of(a).is_ok_and(|id| self.history.contains(&id)))
+    }
+
+    /// [`regenerable::repo_newest`], found once per checkout.
+    fn repo_newest(&self, repo: &Path) -> Result<SystemTime, Problem> {
+        if let Some(known) = self.newest.borrow().get(repo) {
+            return known.clone();
+        }
+        let newest = regenerable::repo_newest(repo);
+        self.newest
+            .borrow_mut()
+            .insert(repo.to_path_buf(), newest.clone());
+        newest
+    }
+}
+
+/// Scan-level problems, each listed once; a folder that can't be read is named once.
+#[derive(Default)]
+pub(crate) struct Problems {
+    list: RefCell<Vec<Problem>>,
+    unreadable: RefCell<HashSet<PathBuf>>,
+}
+
+impl Problems {
+    pub(crate) fn add(&self, problem: Problem) {
+        let mut list = self.list.borrow_mut();
+        if !list.contains(&problem) {
+            list.push(problem);
+        }
+    }
+
+    /// `path` could not be read: whatever is in it is not listed.
+    pub(crate) fn unreadable(&self, path: &Path, why: &dyn Display) {
+        if self.unreadable.borrow_mut().insert(path.to_path_buf()) {
+            self.add(Problem::new(
+                codes::UNREADABLE_FOLDER,
+                format!(
+                    "{} could not be read ({why}); leftovers in it, if any, are not listed",
+                    paths::display(path)
+                ),
+            ));
+        }
+    }
+
+    fn into_vec(self) -> Vec<Problem> {
+        self.list.into_inner()
+    }
+}
+
+/// Paths to classify, each once (by identity when it exists, else by text), in the order found.
+#[derive(Default)]
+struct Candidates {
+    paths: Vec<PathBuf>,
+    ids: HashSet<Identity>,
+    texts: HashSet<PathBuf>,
+}
+
+impl Candidates {
+    fn add(&mut self, path: &Path) {
+        let new = match Identity::of(path) {
+            Ok(id) => self.ids.insert(id),
+            Err(_) => self.texts.insert(path.to_path_buf()),
+        };
+        if new {
+            self.paths.push(path.to_path_buf());
+        }
+    }
+}
+
+/// True for a name that is exactly one of [`REGENERABLE_NAMES`].
+fn is_regenerable_name(name: &OsStr) -> bool {
+    REGENERABLE_NAMES
+        .iter()
+        .any(|r| r.as_bytes() == name.as_encoded_bytes())
+}
+
+/// True when `time` is at least `age` before `now`.
+pub(crate) fn older_than(time: SystemTime, now: SystemTime, age: Duration) -> bool {
+    now.checked_sub(age).is_some_and(|limit| time <= limit)
+}
+
+/// The item's size when everything in it could be read; otherwise unknown, with a problem.
+pub(crate) fn record_size(item: &mut Leftover, size: &SizeResult) {
+    match size.unreadable.first() {
+        None => item.size = Some(size.bytes),
+        Some(first) => item.problems.push(Problem::new(
+            codes::UNREADABLE_ENTRIES,
+            format!(
+                "{} entries could not be read (first: {}); size and contents are unknown",
+                size.unreadable.len(),
+                paths::display(first)
+            ),
+        )),
+    }
+}
+
+/// True when both paths exist and are the same object.
+fn same(a: &Path, b: &Path) -> bool {
+    paths::same_path(a, b).unwrap_or(false)
+}
 
 /// The folders, inside a main checkout, where agents put their worktrees.
 pub const WORKTREE_DIRS: [&str; 3] = [".worktrees", ".codex-worktrees", ".claude/worktrees"];

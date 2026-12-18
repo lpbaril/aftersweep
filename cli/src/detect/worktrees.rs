@@ -163,8 +163,8 @@ impl WorktreeFinder {
         }
     }
 
-    /// [`git_gate`], asked once.
-    fn gate(&self) -> Result<(), Problem> {
+    /// [`git_gate`], asked once: whether git may be asked anything during this scan.
+    pub fn gate(&self) -> Result<(), Problem> {
         self.gate.get_or_init(|| git_gate(&self.git)).clone()
     }
 
@@ -554,7 +554,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 /// An item with nothing known yet.
-fn blank(path: &Path, kind: Kind) -> Leftover {
+pub(crate) fn blank(path: &Path, kind: Kind) -> Leftover {
     Leftover {
         path: path.to_path_buf(),
         kind,
@@ -637,9 +637,20 @@ pub(crate) fn has_bb_marker(path: &Path) -> bool {
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
-    entries.flatten().any(|e| {
-        let name = e.file_name();
-        let name = name.as_encoded_bytes();
-        name.starts_with(b".bb-env-") && name.ends_with(b".sh")
-    })
+    entries.flatten().any(|e| is_bb_marker(&e.file_name()))
+}
+
+fn is_bb_marker(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.starts_with(b".bb-env-") && name.ends_with(b".sh")
+}
+
+/// Whether a `.bb-env-*.sh` file is directly inside `path`; an error when it can't be listed.
+pub(crate) fn bb_marker(path: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(path)? {
+        if is_bb_marker(&entry?.file_name()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
