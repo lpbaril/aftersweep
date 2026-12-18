@@ -3,8 +3,8 @@
 //! folders; path-text and mount-table rules are checked as text on every system.
 
 use aftersweep_core::location::{
-    CloudRoot, DetectSources, Location, LocationEnv, Mount, classify, classify_path_text, detect,
-    detect_with, linux_fs_type_location, mount_of,
+    CloudRoot, DetectSources, Location, LocationEnv, Mount, classify, classify_path_text,
+    decode_qsettings_value, detect, detect_with, linux_fs_type_location, mount_of,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,11 @@ fn detect_in(home: &Path) -> LocationEnv {
     detect_with(home, &DetectSources::default())
 }
 
+/// A home folder that doesn't exist: every root that can't be examined then counts as inside it.
+fn no_home() -> &'static Path {
+    Path::new("")
+}
+
 fn is_unknown(location: &Location) -> bool {
     matches!(location, Location::Unknown { .. })
 }
@@ -47,7 +52,7 @@ fn item_under_a_registered_cloud_root_is_cloud() {
         root(&tmp.path().join("gone"), "Ghost"),
         root(&synced, "OneDrive"),
     ];
-    let env = LocationEnv::new(roots.clone(), false);
+    let env = LocationEnv::new(roots.clone(), false, no_home());
     assert!(env.problems.is_empty(), "a root that is gone is no problem");
 
     assert_eq!(classify(&item, &env), cloud("OneDrive"));
@@ -62,7 +67,7 @@ fn item_under_a_registered_cloud_root_is_cloud() {
     let nested = make_dir(&synced.join("Dropbox"));
     let mut roots = roots;
     roots.push(root(&nested, "Dropbox"));
-    let both = LocationEnv::new(roots, false);
+    let both = LocationEnv::new(roots, false, no_home());
     assert_eq!(classify(&nested, &both), cloud("Dropbox"));
     assert_eq!(classify(&item, &both), cloud("OneDrive"));
 }
@@ -73,7 +78,7 @@ fn cloud_root_is_matched_through_links_and_letter_case() {
     let tmp = TempDir::new().unwrap();
     let synced = make_dir(&tmp.path().join("Synced"));
     make_dir(&synced.join("project"));
-    let env = LocationEnv::new(vec![root(&synced, "OneDrive")], false);
+    let env = LocationEnv::new(vec![root(&synced, "OneDrive")], false, no_home());
 
     // A link from outside into the cloud folder still leads into it.
     let link = tmp.path().join("shortcut");
@@ -83,7 +88,7 @@ fn cloud_root_is_matched_through_links_and_letter_case() {
     // A root registered as a link to the cloud folder still covers it.
     let root_link = tmp.path().join("root-link");
     std::os::unix::fs::symlink(&synced, &root_link).unwrap();
-    let via_link = LocationEnv::new(vec![root(&root_link, "OneDrive")], false);
+    let via_link = LocationEnv::new(vec![root(&root_link, "OneDrive")], false, no_home());
     assert_eq!(
         classify(&synced.join("project"), &via_link),
         cloud("OneDrive")
@@ -91,8 +96,11 @@ fn cloud_root_is_matched_through_links_and_letter_case() {
 
     // On a case-insensitive file system, another spelling of the root is the same folder.
     if !aftersweep_core::paths::dir_is_case_sensitive(tmp.path()).unwrap_or(true) {
-        let other_case =
-            LocationEnv::new(vec![root(&tmp.path().join("SYNCED"), "OneDrive")], false);
+        let other_case = LocationEnv::new(
+            vec![root(&tmp.path().join("SYNCED"), "OneDrive")],
+            false,
+            no_home(),
+        );
         assert_eq!(
             classify(&synced.join("project"), &other_case),
             cloud("OneDrive")
@@ -183,6 +191,12 @@ fn dropbox_folder_from_its_info_file_is_cloud() {
             .any(|r| r.path == Path::new("Dropbox (Personal)"))
     );
     assert!(env.problems.iter().any(|p| p.contains("absolute")));
+    // A record with no usable folder is like a broken one: the default stands in.
+    assert_eq!(classify(&default, &env), cloud("Dropbox"));
+    fs::write(info_dir.join("info.json"), r#"{"personal": {}}"#).unwrap();
+    let env = detect_in(&home);
+    assert_eq!(classify(&default, &env), cloud("Dropbox"));
+    assert!(env.problems.iter().any(|p| p.contains("no usable")));
 }
 
 #[cfg(unix)]
@@ -196,12 +210,15 @@ fn onedrive_and_nextcloud_folders_from_their_configs_are_cloud() {
     let default_onedrive = make_dir(&home.join("OneDrive/x"));
     let default_nextcloud = make_dir(&home.join("Nextcloud/x"));
     let commented = make_dir(&tmp.path().join("commented/x"));
+    let quoted = make_dir(&tmp.path().join("a,b\\c/x"));
+    let accented = make_dir(&tmp.path().join("caf\u{e9}/x"));
+    let flatpak = make_dir(&tmp.path().join("flatpak/x"));
 
     make_dir(&config.join("onedrive"));
     fs::write(
         config.join("onedrive/config"),
         format!(
-            "# sync_dir = \"{}\"\nsync_dir = \"~/Cloud/OD\"\nskip_file = \"~*\"\n",
+            "# sync_dir = \"{}\"\nsync_dir = \"$HOME/Cloud/OD\"\nskip_file = \"~*\"\n",
             commented.parent().unwrap().display()
         ),
     )
@@ -210,8 +227,22 @@ fn onedrive_and_nextcloud_folders_from_their_configs_are_cloud() {
     fs::write(
         config.join("Nextcloud/nextcloud.cfg"),
         format!(
-            "[Accounts]\n0\\Folders\\1\\localPath={}/\n0\\Folders\\2\\localPath=relative\n",
-            nextcloud.parent().unwrap().display()
+            "[Accounts]\n0\\Folders\\1\\localPath={}/\n0\\Folders\\2\\localPath=relative\n\
+             0\\Folders\\3\\localPath=\"{t}/a,b\\\\c\"\n\
+             1\\FoldersWithPlaceholders\\1\\localPath={t}/caf\\xe9\n\
+             1\\Folders\\4\\localPath={t}/bad\\q\n",
+            nextcloud.parent().unwrap().display(),
+            t = tmp.path().display()
+        ),
+    )
+    .unwrap();
+    let flatpak_config =
+        make_dir(&home.join(".var/app/com.nextcloud.desktopclient.nextcloud/config/Nextcloud"));
+    fs::write(
+        flatpak_config.join("nextcloud.cfg"),
+        format!(
+            "[Accounts]\n0\\Folders\\1\\localPath={}\n",
+            flatpak.parent().unwrap().display()
         ),
     )
     .unwrap();
@@ -223,6 +254,16 @@ fn onedrive_and_nextcloud_folders_from_their_configs_are_cloud() {
     assert_eq!(classify(&default_nextcloud, &env), cloud("Nextcloud"));
     assert_eq!(classify(&commented, &env), Location::Local);
     assert!(env.problems.iter().any(|p| p.contains("relative")));
+    // QSettings escapes: a quoted value with `\\`, and `\xe9` for `é`.
+    assert_eq!(classify(&quoted, &env), cloud("Nextcloud"));
+    assert_eq!(classify(&accented, &env), cloud("Nextcloud"));
+    assert_eq!(classify(&flatpak, &env), cloud("Nextcloud"));
+    // An escape that can't be decoded is a problem, never silently dropped.
+    assert!(
+        env.problems.iter().any(|p| p.contains("unknown escape")),
+        "{:?}",
+        env.problems
+    );
 
     // `$XDG_CONFIG_HOME` is where the configs are looked for when given.
     let elsewhere = make_dir(&tmp.path().join("xdg"));
@@ -244,7 +285,11 @@ fn root_that_cannot_be_examined_makes_every_path_unknown() {
     fs::write(&file, "x").unwrap();
     let item = make_dir(&tmp.path().join("code"));
     // Not "not found": a folder can't be inside a file.
-    let env = LocationEnv::new(vec![root(&file.join("Synced"), "OneDrive")], false);
+    let env = LocationEnv::new(
+        vec![root(&file.join("Synced"), "OneDrive")],
+        false,
+        no_home(),
+    );
     assert_eq!(env.problems.len(), 1, "{:?}", env.problems);
     assert!(is_unknown(&classify(&item, &env)));
 }
@@ -342,7 +387,7 @@ fn unc_and_wsl_paths_are_not_local() {
 
 #[test]
 fn mnt_drive_inside_wsl_is_not_local() {
-    let wsl = LocationEnv::new(Vec::new(), true);
+    let wsl = LocationEnv::new(Vec::new(), true, no_home());
     assert_eq!(classify(Path::new("/mnt/c/x"), &wsl), Location::Wsl);
     assert_eq!(classify(Path::new("/mnt/D"), &wsl), Location::Wsl);
     // Outside WSL `/mnt/c` is an ordinary folder name (and missing here).
@@ -440,4 +485,85 @@ fn location_serializes_with_a_kind_tag() {
         }),
         serde_json::json!({"kind": "unknown", "reason": "x"})
     );
+}
+
+#[test]
+fn qsettings_values_are_decoded_or_refused() {
+    assert_eq!(
+        decode_qsettings_value("/home/me/Nextcloud/").unwrap(),
+        "/home/me/Nextcloud/"
+    );
+    assert_eq!(decode_qsettings_value(r#""/a,b\\c""#).unwrap(), r"/a,b\c");
+    assert_eq!(decode_qsettings_value(r"/caf\xe9").unwrap(), "/café");
+    assert_eq!(decode_qsettings_value(r"/x\xd83d\xde00").unwrap(), "/x😀");
+    assert_eq!(
+        decode_qsettings_value(r#"/a\"b\tc\n\0"#).unwrap(),
+        "/a\"b\tc\n\0"
+    );
+    assert_eq!(decode_qsettings_value("  /spaced  ").unwrap(), "/spaced");
+    assert_eq!(decode_qsettings_value(r#"" /kept ""#).unwrap(), " /kept ");
+    assert_eq!(decode_qsettings_value("@@/at").unwrap(), "@/at");
+    for bad in [
+        r"/bad\q",
+        r"/lone\",
+        r"/x\x",
+        r"/x\x110000",
+        r"/x\xd83d",
+        "/a,b",
+        "\"/open",
+        "@Variant(\\0\\0)",
+    ] {
+        assert!(decode_qsettings_value(bad).is_err(), "{bad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_root_outside_home_is_only_a_problem() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = make_dir(&tmp.path().join("home"));
+    let item = make_dir(&tmp.path().join("code"));
+    let other = make_dir(&tmp.path().join("other-user"));
+    let locked_in_home = make_dir(&home.join("locked"));
+    make_dir(&other.join("OneDrive"));
+    make_dir(&locked_in_home.join("OneDrive"));
+
+    /// Restores access so the temp folder can be removed, even if an assertion fails.
+    struct Unlock(Vec<PathBuf>);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    let _unlock = Unlock(vec![other.clone(), locked_in_home.clone()]);
+    for dir in [&other, &locked_in_home] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    if fs::read_dir(&other).is_ok() {
+        eprintln!("skipped: permissions are not enforced for this user (root?)");
+        return;
+    }
+
+    // Another user's OneDrive: listed as a problem, but paths elsewhere are still known.
+    let env = LocationEnv::new(
+        vec![root(&other.join("OneDrive"), "OneDrive")],
+        false,
+        &home,
+    );
+    assert_eq!(env.problems.len(), 1, "{:?}", env.problems);
+    assert_eq!(env.root_failure(), None);
+    assert_eq!(classify(&item, &env), Location::Local);
+    assert!(is_unknown(&classify(&other.join("OneDrive"), &env)));
+
+    // The same failure inside this user's home makes every path unknown.
+    let env = LocationEnv::new(
+        vec![root(&locked_in_home.join("OneDrive"), "OneDrive")],
+        false,
+        &home,
+    );
+    assert!(env.root_failure().is_some());
+    assert!(is_unknown(&classify(&item, &env)));
 }

@@ -48,10 +48,12 @@ pub struct LocationEnv {
 }
 
 impl LocationEnv {
-    /// `cloud_roots` with their identities taken now. A root that doesn't exist is skipped; one
-    /// that can't be examined for any other reason is a problem, and makes every path unknown.
+    /// `cloud_roots` with their identities taken now, for the user whose home is `home`. A root
+    /// that doesn't exist is skipped. One that can't be examined is a problem, and makes every
+    /// path unknown, unless it is a permission error outside `home` (another user's folder:
+    /// nothing in it can be listed or removed by this user anyway).
     /// `wsl`: running under WSL, where `/mnt/<drive>` and 9p/drvfs mounts are Windows drives.
-    pub fn new(cloud_roots: Vec<CloudRoot>, wsl: bool) -> LocationEnv {
+    pub fn new(cloud_roots: Vec<CloudRoot>, wsl: bool, home: &Path) -> LocationEnv {
         let mut env = LocationEnv {
             wsl,
             ..LocationEnv::default()
@@ -66,13 +68,21 @@ impl LocationEnv {
                         root.provider,
                         paths::display(&root.path)
                     );
-                    env.root_failure.get_or_insert_with(|| problem.clone());
+                    let denied = err.kind() == io::ErrorKind::PermissionDenied;
+                    if root_failure_blocks(denied, || may_be_under(&root.path, home)) {
+                        env.root_failure.get_or_insert_with(|| problem.clone());
+                    }
                     env.problems.push(problem);
                 }
             }
         }
         env.cloud_roots = cloud_roots;
         env
+    }
+
+    /// The problem that makes every path unknown, if there is one.
+    pub fn root_failure(&self) -> Option<&str> {
+        self.root_failure.as_deref()
     }
 
     pub fn cloud_roots(&self) -> &[CloudRoot] {
@@ -89,6 +99,38 @@ impl LocationEnv {
             .get_or_init(|| fs::read("/proc/self/mountinfo").ok())
             .as_deref()
     }
+}
+
+/// Whether a root that exists but can't be examined makes every path unknown: always, except a
+/// permission error on a root that is certainly not inside the home folder.
+fn root_failure_blocks(permission_denied: bool, may_be_under_home: impl FnOnce() -> bool) -> bool {
+    !permission_denied || may_be_under_home()
+}
+
+/// Whether `root` (which can't be resolved) may be `home` or inside it: its deepest ancestor that
+/// resolves is resolved, and that path and its ancestors are compared with `home` by identity.
+/// Every doubt (a relative path, `..`, nothing resolves, an identity that can't be taken) is yes.
+fn may_be_under(root: &Path, home: &Path) -> bool {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return true;
+    }
+    let Ok(home_id) = paths::resolve(home).and_then(|h| Identity::of(&h)) else {
+        return true;
+    };
+    let Some(resolved) = root
+        .ancestors()
+        .skip(1)
+        .find_map(|a| paths::resolve(a).ok())
+    else {
+        return true;
+    };
+    resolved
+        .ancestors()
+        .any(|a| Identity::of(a).map_or(true, |id| id == home_id))
 }
 
 /// Where [`detect_with`] looks, besides files under the home folder.
@@ -161,7 +203,7 @@ pub fn detect_with(home: &Path, sources: &DetectSources) -> LocationEnv {
     let wsl = sources.wsl_probe && paths::running_under_wsl();
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let wsl = false;
-    let mut env = LocationEnv::new(found.roots, wsl);
+    let mut env = LocationEnv::new(found.roots, wsl, home);
     env.problems.splice(0..0, found.problems);
     env
 }
@@ -181,17 +223,22 @@ impl Found {
         });
     }
 
-    /// A root named in a configuration file: only absolute paths are taken.
-    fn configured_root(&mut self, path: PathBuf, provider: &str, source: &Path) {
-        if path.is_absolute() {
-            self.root(path, provider);
+    /// A root named in a configuration file or the registry (`source` says which): only
+    /// absolute paths are taken. True when it was taken.
+    fn configured_root(&mut self, path: PathBuf, provider: &str, source: &str) -> bool {
+        let what = if !path.is_absolute() {
+            "is not an absolute path"
+        } else if path.as_os_str().to_string_lossy().contains('\0') {
+            "contains a NUL character"
         } else {
-            self.problems.push(format!(
-                "{} names a {provider} folder that is not an absolute path: {}",
-                paths::display(source),
-                paths::display(&path)
-            ));
-        }
+            self.root(path, provider);
+            return true;
+        };
+        self.problems.push(format!(
+            "{source} names a {provider} folder that {what}: {}",
+            paths::display(&path)
+        ));
+        false
     }
 }
 
@@ -516,10 +563,18 @@ fn dropbox_roots(home: &Path, sources: &DetectSources, found: &mut Found) {
             use_default = true;
             continue;
         };
+        let source = paths::display(&file);
+        let mut usable = false;
         for account in accounts.values() {
             if let Some(path) = account.get("path").and_then(serde_json::Value::as_str) {
-                found.configured_root(PathBuf::from(path), "Dropbox", &file);
+                usable |= found.configured_root(PathBuf::from(path), "Dropbox", &source);
             }
+        }
+        if !usable {
+            found
+                .problems
+                .push(format!("{source} names no usable Dropbox folder"));
+            use_default = true;
         }
     }
     if use_default {
@@ -527,14 +582,86 @@ fn dropbox_roots(home: &Path, sources: &DetectSources, found: &mut Found) {
     }
 }
 
-/// `value` with a leading `~` meaning `home`.
+/// `value` with a leading `~`, `$HOME` or `${HOME}` meaning `home`.
 #[cfg(unix)]
 fn expand_home(value: &str, home: &Path) -> PathBuf {
-    match value.strip_prefix('~') {
-        Some("") => home.to_path_buf(),
-        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(value),
+    for prefix in ["~", "${HOME}", "$HOME"] {
+        match value.strip_prefix(prefix) {
+            Some("") => return home.to_path_buf(),
+            Some(rest) if rest.starts_with('/') => {
+                return home.join(rest.trim_start_matches('/'));
+            }
+            _ => {}
+        }
     }
+    PathBuf::from(value)
+}
+
+/// A value from a Qt `QSettings` INI file (Nextcloud's configuration): quoted parts, and the
+/// escapes `\\ \" \' \? \a \b \f \n \r \t \v`, `\x` + hex digits and `\` + octal digits (each
+/// one UTF-16 code unit, surrogate pairs combined), and `@@` for a leading `@`. A value that
+/// can't be decoded (an unknown escape, a list, an unclosed quote, a `@Type(…)` value, broken
+/// UTF-16) is an error.
+pub fn decode_qsettings_value(raw: &str) -> Result<String, String> {
+    let mut text = raw.trim_matches([' ', '\t']);
+    let mut units: Vec<u16> = Vec::new();
+    if let Some(rest) = text.strip_prefix("@@") {
+        units.push(u16::from(b'@'));
+        text = rest;
+    } else if text.starts_with('@') {
+        return Err("is not a plain string".to_string());
+    }
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    let mut buf = [0u16; 2];
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => return Err("is a list, not one path".to_string()),
+            '\\' => {
+                let Some(escape) = chars.next() else {
+                    return Err("ends in a lone backslash".to_string());
+                };
+                let simple = match escape {
+                    '\\' | '"' | '\'' | '?' => Some(escape),
+                    'a' => Some('\x07'),
+                    'b' => Some('\x08'),
+                    'f' => Some('\x0c'),
+                    'n' => Some('\n'),
+                    'r' => Some('\r'),
+                    't' => Some('\t'),
+                    'v' => Some('\x0b'),
+                    _ => None,
+                };
+                if let Some(plain) = simple {
+                    units.extend_from_slice(plain.encode_utf16(&mut buf));
+                    continue;
+                }
+                let (radix, mut value, mut digits) = match escape {
+                    'x' => (16, 0u32, 0),
+                    '0'..='7' => (8, escape as u32 - u32::from(b'0'), 1),
+                    other => return Err(format!("has an unknown escape \\{other}")),
+                };
+                while let Some(digit) = chars.peek().and_then(|d| d.to_digit(radix)) {
+                    chars.next();
+                    value = value * radix + digit;
+                    digits += 1;
+                    if value > 0xFFFF {
+                        return Err("has an escape beyond one UTF-16 code unit".to_string());
+                    }
+                }
+                if digits == 0 {
+                    return Err("has a \\x escape without digits".to_string());
+                }
+                units.push(value as u16);
+            }
+            other => units.extend_from_slice(other.encode_utf16(&mut buf)),
+        }
+    }
+    if quoted {
+        return Err("has an unclosed quote".to_string());
+    }
+    String::from_utf16(&units).map_err(|_| "is not valid UTF-16".to_string())
 }
 
 /// `value` without one pair of surrounding double quotes.
@@ -569,26 +696,47 @@ fn unix_client_roots(home: &Path, sources: &DetectSources, found: &mut Found) {
                     && key.trim() == "sync_dir"
                 {
                     let path = expand_home(unquote(value.trim()), home);
-                    found.configured_root(path, "OneDrive", &file);
+                    found.configured_root(path, "OneDrive", &paths::display(&file));
                 }
             }
         }
     }
     found.root(home.join("OneDrive"), "OneDrive");
 
-    // Nextcloud: `0\Folders\1\localPath=/home/me/Nextcloud/` in `Nextcloud/nextcloud.cfg`.
-    let file = config.join("Nextcloud").join("nextcloud.cfg");
-    match read_config(&file) {
-        ConfigFile::Missing => {}
-        ConfigFile::Problem(problem) => found.problems.push(problem),
-        ConfigFile::Contents(contents) => {
-            for line in String::from_utf8_lossy(&contents).lines() {
-                if let Some((key, value)) = line.split_once('=')
-                    && key.trim().rsplit(['\\', '/']).next() == Some("localPath")
-                {
-                    let path = PathBuf::from(unquote(value.trim()));
-                    found.configured_root(path, "Nextcloud", &file);
+    // Nextcloud: `0\Folders\1\localPath=/home/me/Nextcloud/` in `Nextcloud/nextcloud.cfg`, for
+    // the packaged client and the Flatpak one.
+    let flatpak = home
+        .join(".var/app/com.nextcloud.desktopclient.nextcloud/config")
+        .join("Nextcloud")
+        .join("nextcloud.cfg");
+    for file in [config.join("Nextcloud").join("nextcloud.cfg"), flatpak] {
+        let source = paths::display(&file);
+        let contents = match read_config(&file) {
+            ConfigFile::Missing => continue,
+            ConfigFile::Problem(problem) => {
+                found.problems.push(problem);
+                continue;
+            }
+            ConfigFile::Contents(contents) => contents,
+        };
+        let Ok(text) = std::str::from_utf8(&contents) else {
+            found.problems.push(format!("{source} is not UTF-8"));
+            continue;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim().rsplit(['\\', '/']).next() != Some("localPath") {
+                continue;
+            }
+            match decode_qsettings_value(value) {
+                Ok(path) => {
+                    found.configured_root(PathBuf::from(path), "Nextcloud", &source);
                 }
+                Err(why) => found.problems.push(format!(
+                    "{source} has a Nextcloud folder that can't be read: the value {why}"
+                )),
             }
         }
     }
@@ -840,24 +988,47 @@ mod sys {
 }
 
 /// Read-only access to the registry: every key is opened with `KEY_READ` and closed on drop.
+/// A key or value that isn't there is normal; any other failure is recorded as a problem.
 #[cfg(windows)]
 mod registry {
     use super::Found;
     use std::ffi::OsString;
+    use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+        ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_SZ,
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     /// No key here has anywhere near this many subkeys or values; stops a runaway enumeration.
     const MAX_ENTRIES: u32 = 10_000;
     /// Registry strings longer than this (in UTF-16 units) are not paths; they are skipped.
     const MAX_STRING_UNITS: usize = 1 << 16;
+
+    /// A failed registry call, as a problem naming `what` was being read.
+    type Failure = String;
+
+    fn failure(what: &str, status: u32) -> Failure {
+        format!(
+            "the registry entry {what} can't be read: {}",
+            io::Error::from_raw_os_error(status as i32)
+        )
+    }
+
+    fn absent(status: u32) -> bool {
+        status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -869,38 +1040,48 @@ mod registry {
         out
     }
 
-    struct Key(HKEY);
+    struct Key {
+        handle: HKEY,
+        /// For problems: `HKCU\…` and so on.
+        name: String,
+    }
 
     impl Drop for Key {
         fn drop(&mut self) {
-            // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed exactly once, here.
-            unsafe { RegCloseKey(self.0) };
+            // SAFETY: `handle` was opened by `RegOpenKeyExW` and is closed exactly once, here.
+            unsafe { RegCloseKey(self.handle) };
         }
     }
 
     impl Key {
-        fn open(parent: HKEY, sub: &[u16]) -> Option<Key> {
+        /// `None` when the key isn't there.
+        fn open(parent: HKEY, parent_name: &str, sub: &[u16]) -> Result<Option<Key>, Failure> {
+            let name = format!("{parent_name}\\{}", String::from_utf16_lossy(sub));
             let sub = nul_terminated(sub);
-            let mut key: HKEY = null_mut();
-            // SAFETY: `sub` is NUL-terminated and outlives the call; `key` is writable.
+            let mut handle: HKEY = null_mut();
+            // SAFETY: `sub` is NUL-terminated and outlives the call; `handle` is writable.
             let status = unsafe {
                 RegOpenKeyExW(
                     parent,
                     sub.as_ptr(),
                     0,
                     KEY_READ | KEY_WOW64_64KEY,
-                    &mut key,
+                    &mut handle,
                 )
             };
-            (status == ERROR_SUCCESS).then_some(Key(key))
+            match status {
+                ERROR_SUCCESS => Ok(Some(Key { handle, name })),
+                s if absent(s) => Ok(None),
+                s => Err(failure(&name, s)),
+            }
         }
 
-        fn child(&self, sub: &[u16]) -> Option<Key> {
-            Key::open(self.0, sub)
+        fn child(&self, sub: &[u16]) -> Result<Option<Key>, Failure> {
+            Key::open(self.handle, &self.name, sub)
         }
 
         /// Names of the subkeys (a key name has at most 255 characters).
-        fn subkeys(&self) -> Vec<Vec<u16>> {
+        fn subkeys(&self) -> Result<Vec<Vec<u16>>, Failure> {
             let mut names = Vec::new();
             for index in 0..MAX_ENTRIES {
                 let mut name = [0u16; 256];
@@ -908,7 +1089,7 @@ mod registry {
                 // SAFETY: `name` is writable for `len` units; the other out-pointers may be null.
                 let status = unsafe {
                     RegEnumKeyExW(
-                        self.0,
+                        self.handle,
                         index,
                         name.as_mut_ptr(),
                         &mut len,
@@ -918,16 +1099,17 @@ mod registry {
                         null_mut(),
                     )
                 };
-                if status != ERROR_SUCCESS {
-                    break;
+                match status {
+                    ERROR_SUCCESS => names.push(name[..len as usize].to_vec()),
+                    ERROR_NO_MORE_ITEMS => break,
+                    s => return Err(failure(&self.name, s)),
                 }
-                names.push(name[..len as usize].to_vec());
             }
-            names
+            Ok(names)
         }
 
         /// Names of the values (a value name has at most 16,383 characters).
-        fn value_names(&self) -> Vec<Vec<u16>> {
+        fn value_names(&self) -> Result<Vec<Vec<u16>>, Failure> {
             let mut names = Vec::new();
             let mut name = vec![0u16; 16_384];
             for index in 0..MAX_ENTRIES {
@@ -935,7 +1117,7 @@ mod registry {
                 // SAFETY: `name` is writable for `len` units; the other out-pointers may be null.
                 let status = unsafe {
                     RegEnumValueW(
-                        self.0,
+                        self.handle,
                         index,
                         name.as_mut_ptr(),
                         &mut len,
@@ -945,16 +1127,19 @@ mod registry {
                         null_mut(),
                     )
                 };
-                if status != ERROR_SUCCESS {
-                    break;
+                match status {
+                    ERROR_SUCCESS => names.push(name[..len as usize].to_vec()),
+                    ERROR_NO_MORE_ITEMS => break,
+                    s => return Err(failure(&self.name, s)),
                 }
-                names.push(name[..len as usize].to_vec());
             }
-            names
+            Ok(names)
         }
 
-        /// A `REG_SZ` value (`REG_EXPAND_SZ` comes back expanded), without its terminating NUL.
-        fn string(&self, name: &[u16]) -> Option<OsString> {
+        /// A `REG_SZ` value (`REG_EXPAND_SZ` comes back expanded), without its terminating NUL;
+        /// `None` when the value isn't there.
+        fn string(&self, name: &[u16]) -> Result<Option<OsString>, Failure> {
+            let what = format!("{}\\{}", self.name, String::from_utf16_lossy(name));
             let name = nul_terminated(name);
             let mut buf = vec![0u16; 512];
             loop {
@@ -962,7 +1147,7 @@ mod registry {
                 // SAFETY: `name` is NUL-terminated; `buf` is writable for `bytes` bytes.
                 let status = unsafe {
                     RegGetValueW(
-                        self.0,
+                        self.handle,
                         null(),
                         name.as_ptr(),
                         RRF_RT_REG_SZ,
@@ -971,23 +1156,25 @@ mod registry {
                         &mut bytes,
                     )
                 };
-                if status == ERROR_MORE_DATA {
-                    // The value can change between calls, so grow by at least double each time.
-                    if buf.len() >= MAX_STRING_UNITS {
-                        return None;
+                match status {
+                    ERROR_SUCCESS => {}
+                    ERROR_MORE_DATA => {
+                        // The value can change between calls: grow by at least double each time.
+                        if buf.len() >= MAX_STRING_UNITS {
+                            return Err(format!("the registry entry {what} is too long"));
+                        }
+                        let wanted = (bytes as usize / 2 + 1).max(buf.len() * 2);
+                        buf.resize(wanted.min(MAX_STRING_UNITS), 0);
+                        continue;
                     }
-                    let wanted = (bytes as usize / 2 + 1).max(buf.len() * 2);
-                    buf.resize(wanted.min(MAX_STRING_UNITS), 0);
-                    continue;
-                }
-                if status != ERROR_SUCCESS {
-                    return None;
+                    s if absent(s) => return Ok(None),
+                    s => return Err(failure(&what, s)),
                 }
                 let mut units = &buf[..(bytes as usize / 2).min(buf.len())];
                 while let [rest @ .., 0] = units {
                     units = rest;
                 }
-                return Some(OsString::from_wide(units));
+                return Ok(Some(OsString::from_wide(units)));
             }
         }
     }
@@ -1011,67 +1198,160 @@ mod registry {
         }
     }
 
-    pub fn cloud_roots(found: &mut Found) {
-        let mut push = |path: OsString, provider: &str| {
-            if !path.is_empty() {
-                found.root(PathBuf::from(path), provider);
-            }
+    /// The string SID of the user this process runs as (`S-1-5-21-…`).
+    fn current_user_sid() -> Option<String> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is writable.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        // SAFETY: `token` was just opened and nothing else owns it; dropping closes it.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        use std::os::windows::io::AsRawHandle;
+        let mut len = 0u32;
+        // SAFETY: asks only for the size; no buffer is written.
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut len) };
+        if len == 0 || len > 64 * 1024 {
+            return None;
+        }
+        // `u64`s, so the buffer is aligned for `TOKEN_USER`.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `buf` is writable for `len` bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            )
         };
-        if let Some(accounts) = Key::open(
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: the call filled `buf` with a `TOKEN_USER`, which it is aligned for.
+        let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: `sid` points into `buf`, alive for the call; `text` is writable.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        // SAFETY: `text` is the NUL-terminated string the call allocated.
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `len` units before the NUL are readable.
+        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: `text` was allocated by `ConvertSidToStringSidW` with `LocalAlloc`.
+        unsafe { LocalFree(text as HLOCAL) };
+        Some(sid)
+    }
+
+    pub fn cloud_roots(found: &mut Found) {
+        if let Err(problem) = onedrive_accounts(found) {
+            found.problems.push(problem);
+        }
+        if let Err(problem) = sync_roots(found) {
+            found.problems.push(problem);
+        }
+        if let Err(problem) = google_drive_mount_point(found) {
+            found.problems.push(problem);
+        }
+    }
+
+    fn onedrive_accounts(found: &mut Found) -> Result<(), Failure> {
+        let Some(accounts) = Key::open(
             HKEY_CURRENT_USER,
+            "HKCU",
             &wide(r"Software\Microsoft\OneDrive\Accounts"),
-        ) {
-            for account in accounts.subkeys() {
-                if let Some(folder) = accounts
-                    .child(&account)
-                    .and_then(|key| key.string(&wide("UserFolder")))
-                {
-                    push(folder, "OneDrive");
-                }
+        )?
+        else {
+            return Ok(());
+        };
+        for account in accounts.subkeys()? {
+            let Some(key) = accounts.child(&account)? else {
+                continue;
+            };
+            if let Some(folder) = key.string(&wide("UserFolder"))? {
+                let source = format!(r"{}\UserFolder", key.name);
+                found.configured_root(PathBuf::from(folder), "OneDrive", &source);
             }
         }
-        if let Some(manager) = Key::open(
+        Ok(())
+    }
+
+    /// Sync roots registered with the Cloud Files API, for this user only (every user's when
+    /// this user's SID can't be found). Keys are `<provider>!<user SID>!<account>`, each with
+    /// `UserSyncRoots` values named by user SID.
+    fn sync_roots(found: &mut Found) -> Result<(), Failure> {
+        let Some(manager) = Key::open(
             HKEY_LOCAL_MACHINE,
+            "HKLM",
             &wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"),
-        ) {
-            // Sync root ids are `<provider>!<user SID>!<account>`.
-            for id in manager.subkeys() {
-                let id_text = String::from_utf16_lossy(&id);
-                let provider = match id_text.split('!').next() {
-                    Some(p) if !p.is_empty() => p.to_string(),
-                    _ => "cloud sync".to_string(),
-                };
-                let Some(roots) = manager
-                    .child(&id)
-                    .and_then(|key| key.child(&wide("UserSyncRoots")))
-                else {
-                    continue;
-                };
-                for user in roots.value_names() {
-                    if let Some(path) = roots.string(&user) {
-                        push(path, &provider);
-                    }
-                }
-            }
-        }
-        // Google Drive for desktop's `DefaultMountPoint` (a drive letter or a folder; it may use
-        // environment variables), in its override, user and host-wide scopes.
-        for (hive, path) in [
-            (HKEY_LOCAL_MACHINE, r"Software\Policies\Google\DriveFS"),
-            (HKEY_CURRENT_USER, r"Software\Google\DriveFS"),
-            (HKEY_LOCAL_MACHINE, r"Software\Google\DriveFS"),
-        ] {
-            let Some(value) =
-                Key::open(hive, &wide(path)).and_then(|key| key.string(&wide("DefaultMountPoint")))
+        )?
+        else {
+            return Ok(());
+        };
+        let me = current_user_sid();
+        for id in manager.subkeys()? {
+            let id_text = String::from_utf16_lossy(&id);
+            let provider = match id_text.split('!').next() {
+                Some(p) if !p.is_empty() => p.to_string(),
+                _ => "cloud sync".to_string(),
+            };
+            let Some(roots) = manager
+                .child(&id)?
+                .map(|key| key.child(&wide("UserSyncRoots")))
+                .transpose()?
+                .flatten()
             else {
                 continue;
             };
-            let Some(value) = expand_environment(&value) else {
+            for user in roots.value_names()? {
+                let user_text = String::from_utf16_lossy(&user);
+                if me
+                    .as_ref()
+                    .is_some_and(|me| !me.eq_ignore_ascii_case(&user_text))
+                {
+                    continue;
+                }
+                if let Some(path) = roots.string(&user)? {
+                    let source = format!(r"{}\{user_text}", roots.name);
+                    found.configured_root(PathBuf::from(path), &provider, &source);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Google Drive for desktop's `DefaultMountPoint` (a drive letter or a folder; it may use
+    /// environment variables), from the scope that wins: override, then user, then host-wide.
+    fn google_drive_mount_point(found: &mut Found) -> Result<(), Failure> {
+        for (hive, hive_name, path) in [
+            (
+                HKEY_LOCAL_MACHINE,
+                "HKLM",
+                r"Software\Policies\Google\DriveFS",
+            ),
+            (HKEY_CURRENT_USER, "HKCU", r"Software\Google\DriveFS"),
+            (HKEY_LOCAL_MACHINE, "HKLM", r"Software\Google\DriveFS"),
+        ] {
+            let Some(key) = Key::open(hive, hive_name, &wide(path))? else {
                 continue;
             };
+            let Some(value) = key.string(&wide("DefaultMountPoint"))? else {
+                continue;
+            };
+            let source = format!(r"{}\DefaultMountPoint", key.name);
+            let Some(value) = expand_environment(&value) else {
+                return Err(format!("{source} can't be expanded"));
+            };
             let mount = super::google_drive_mount_point(&value.to_string_lossy());
-            push(mount.into_os_string(), "Google Drive");
+            found.configured_root(mount, "Google Drive", &source);
+            return Ok(());
         }
+        Ok(())
     }
 }
 
@@ -1117,6 +1397,40 @@ mod tests {
         assert_eq!(unescape_mount_field(br"a\040b\011c\134d"), b"a b\tc\\d");
         assert_eq!(unescape_mount_field(br"\0"), br"\0");
         assert_eq!(unescape_mount_field(br"\999"), br"\999");
+    }
+
+    #[test]
+    fn only_a_permission_error_outside_home_spares_other_paths() {
+        assert!(
+            root_failure_blocks(false, || false),
+            "not a permission error"
+        );
+        assert!(root_failure_blocks(true, || true), "may be inside home");
+        assert!(!root_failure_blocks(true, || false));
+        // Paths that can't be placed are treated as inside home.
+        assert!(may_be_under(Path::new("relative/root"), Path::new("/")));
+        assert!(may_be_under(
+            &std::env::temp_dir().join("../x"),
+            Path::new("")
+        ));
+        assert!(may_be_under(&std::env::temp_dir().join("x"), Path::new("")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_is_expanded_in_onedrive_paths() {
+        let home = Path::new("/home/me");
+        for (value, expected) in [
+            ("~", "/home/me"),
+            ("~/OneDrive", "/home/me/OneDrive"),
+            ("$HOME/OneDrive", "/home/me/OneDrive"),
+            ("${HOME}/OneDrive", "/home/me/OneDrive"),
+            ("$HOME", "/home/me"),
+            ("/srv/OneDrive", "/srv/OneDrive"),
+            ("$HOMEX/OneDrive", "$HOMEX/OneDrive"),
+        ] {
+            assert_eq!(expand_home(value, home), Path::new(expected), "{value}");
+        }
     }
 
     #[test]
