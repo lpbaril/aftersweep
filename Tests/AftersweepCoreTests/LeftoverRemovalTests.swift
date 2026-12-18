@@ -162,19 +162,21 @@ final class LeftoverRemovalTests: XCTestCase {
         XCTAssertEqual(savedFolders().count, 1)
         XCTAssertNotNil(saved.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}-\d{6}-wt$"#, options: .regularExpression),
                         saved.lastPathComponent)
-        let patch = try String(contentsOf: saved.appendingPathComponent("changes.patch"), encoding: .utf8)
+        let unstaged = saved.appendingPathComponent("unstaged.patch")
+        let patch = try String(contentsOf: unstaged, encoding: .utf8)
         XCTAssertTrue(patch.contains("+edited line"), patch)
+        XCTAssertFalse(exists(saved.appendingPathComponent("staged.patch")), "nothing staged: no empty patch to apply")
         XCTAssertEqual(try String(contentsOf: saved.appendingPathComponent("untracked/new.txt"), encoding: .utf8), "brand new\n")
         let link = saved.appendingPathComponent("untracked/link")
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), secret.path, "symlinks are saved as symlinks")
         XCTAssertFalse(exists(saved.appendingPathComponent("untracked/node_modules")))
         // The patch applies to the commit the worktree was on.
-        XCTAssertEqual(userGit(["apply", "--check", saved.appendingPathComponent("changes.patch").path], in: repo), 0)
+        XCTAssertEqual(userGit(["apply", "--check", unstaged.path], in: repo), 0)
 
         let e = history.load()
         XCTAssertEqual(e.count, 1)
-        XCTAssertTrue(e.first?.recovery.contains("'feature', then apply \(saved.path)/changes.patch") == true,
-                      e.first?.recovery ?? "")
+        XCTAssertTrue(e.first?.recovery.contains("'feature', then apply the saved changes inside it: git apply "
+            + "'\(unstaged.path)', and copy back \(saved.path)/untracked/. ") == true, e.first?.recovery ?? "")
     }
 
     func testDetachedWorktreeWithUnreachableCommitsGetsKeptBranch() {
@@ -373,7 +375,7 @@ final class LeftoverRemovalTests: XCTestCase {
         sh.waitUntilExit()
         XCTAssertEqual(sh.terminationStatus, 0, command)
         XCTAssertEqual(rev("HEAD", in: wt), head)
-        XCTAssertEqual(userGit(["apply", saved.appendingPathComponent("changes.patch").path], in: wt), 0)
+        XCTAssertEqual(userGit(["apply", saved.appendingPathComponent("unstaged.patch").path], in: wt), 0)
         XCTAssertEqual(try String(contentsOf: wt.appendingPathComponent("README.md"), encoding: .utf8), "edited in a quoted path\n")
     }
 
@@ -1099,6 +1101,57 @@ extension LeftoverRemovalTests {
         XCTAssertEqual(remove(clone).status, 0)
         XCTAssertFalse(exists(clone))
     }
+
+    /// A staged version that differs from both HEAD and the file on disk is in neither a HEAD-to-disk patch nor the
+    /// file: it must be saved on its own (staged.patch, applied with --index), then the unstaged changes on top.
+    func assertStagedVersionSurvives(_ place: Place, file: StaticString = #filePath, line: UInt = #line) throws {
+        var original = ""
+        let u = leftover(place) { dir, _ in
+            let readme = dir.appendingPathComponent("README.md")
+            original = (try? String(contentsOf: readme, encoding: .utf8)) ?? ""
+            write("staged version B\n", readme)
+            mac.git(["add", "README.md"], in: dir)
+            write(original, readme)                                    // the file on disk is HEAD's again
+            write("B\n", dir.appendingPathComponent("added.txt"))
+            mac.git(["add", "added.txt"], in: dir)
+            write("C\n", dir.appendingPathComponent("added.txt"))      // staged B, then edited to C
+        }
+        let r = remove(u, save: true)
+        XCTAssertEqual(r.status, 0, "\(place): \(r.lines.joined(separator: "\n"))", file: file, line: line)
+        XCTAssertFalse(exists(u), "\(place)", file: file, line: line)
+        let saved = try XCTUnwrap(savedFolders().first, "\(place)", file: file, line: line)
+        let staged = saved.appendingPathComponent("staged.patch"), unstaged = saved.appendingPathComponent("unstaged.patch")
+        XCTAssertFalse(exists(saved.appendingPathComponent("changes.patch")), "\(place)", file: file, line: line)
+
+        let recovery = try XCTUnwrap(history.load().last?.recovery, file: file, line: line)
+        XCTAssertTrue(recovery.contains("git apply --index '\(staged.path)', then git apply '\(unstaged.path)'"),
+                      "\(place): \(recovery)", file: file, line: line)
+
+        // Restore as the recovery says: the same commit, then both patches in order.
+        let restored: URL
+        switch place {
+        case .worktree:
+            restored = u
+            XCTAssertEqual(userGit(["worktree", "add", u.path, "feature"], in: u.deletingLastPathComponent()
+                .deletingLastPathComponent()), 0, file: file, line: line)
+        case .clone:
+            restored = mac.root.appendingPathComponent("restored")
+            XCTAssertEqual(userGit(["clone", saved.appendingPathComponent("repo.bundle").path, restored.path],
+                                   in: mac.root), 0, file: file, line: line)
+        }
+        XCTAssertEqual(userGit(["apply", "--index", staged.path], in: restored), 0, "\(place)", file: file, line: line)
+        XCTAssertEqual(userGit(["apply", unstaged.path], in: restored), 0, "\(place)", file: file, line: line)
+        XCTAssertEqual(mac.git(["cat-file", "-p", ":README.md"], in: restored), "staged version B\n", "\(place)",
+                       file: file, line: line)
+        XCTAssertEqual(try String(contentsOf: restored.appendingPathComponent("README.md"), encoding: .utf8), original,
+                       "\(place)", file: file, line: line)
+        XCTAssertEqual(mac.git(["cat-file", "-p", ":added.txt"], in: restored), "B\n", "\(place)", file: file, line: line)
+        XCTAssertEqual(try String(contentsOf: restored.appendingPathComponent("added.txt"), encoding: .utf8), "C\n",
+                       "\(place)", file: file, line: line)
+    }
+
+    func testStagedVersionDifferentFromDiskIsSavedForWorktree() throws { try assertStagedVersionSurvives(.worktree) }
+    func testStagedVersionDifferentFromDiskIsSavedForClone() throws { try assertStagedVersionSurvives(.clone) }
 
     func testShowUntrackedFilesNoDoesNotHideNewFilesInWorktree() throws {
         let wt = leftover(.worktree) { dir, repo in
