@@ -222,9 +222,15 @@ impl WorktreeFinder {
                     _ => match self.orphan_item(path, Some(inside.is_ok())) {
                         Some(item) => item,
                         None => {
-                            if let Err(why) = &inside {
-                                self.note_uninspectable(path, why);
-                            }
+                            let why = match &inside {
+                                Err(why) => {
+                                    format!("git could not be asked about it ({})", why.text)
+                                }
+                                Ok(_) => "git, asked from inside it, names another main checkout \
+                                          or one outside the scan"
+                                    .to_string(),
+                            };
+                            self.note_uninspectable(path, &why);
                             return None;
                         }
                     },
@@ -243,9 +249,10 @@ impl WorktreeFinder {
         Some(item)
     }
 
-    /// When a repo's own worktree list names `path`, but git can't be asked from inside it: a
-    /// scan problem, so the folder isn't silently left out. A folder no list names stays nothing.
-    fn note_uninspectable(&self, path: &Path, why: &Problem) {
+    /// When a repo's own worktree list names `path`, but the folder can't be inspected as that
+    /// repo's worktree (`why`): a scan problem, so it isn't silently left out. A folder no list
+    /// names stays nothing.
+    fn note_uninspectable(&self, path: &Path, why: &str) {
         let Some(repo) = self.repos.iter().find(|repo| {
             self.worktrees_of(repo)
                 .is_ok_and(|all| all.iter().skip(1).any(|e| same(&e.path, path)))
@@ -255,11 +262,10 @@ impl WorktreeFinder {
         let problem = Problem::new(
             codes::WORKTREE_UNVERIFIED,
             format!(
-                "{} is listed by git as a worktree of {}, but git could not be asked about it \
-                 from inside ({}); it is not listed; ask the user",
+                "{} is listed by git as a worktree of {}, but {why}; it is not listed; ask the \
+                 user",
                 paths::display(path),
                 paths::display(repo),
-                why.text
             ),
         );
         let mut noted = self.noted.lock().unwrap();
@@ -348,6 +354,9 @@ pub(crate) fn record_files_without_repo(
     nested.sort();
     nested.dedup();
     match nested.first() {
+        // Something unread may be a repository (a `.git` that can't be listed): then nothing is
+        // known by construction; `unreadable_entries` below says why.
+        None if !files.unreadable.is_empty() => {}
         None => {
             item.unpushed = Some(0);
             item.has_stash = Some(false);

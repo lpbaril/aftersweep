@@ -486,6 +486,10 @@ fn task_folder_with_an_unreadable_entry_has_unknown_size_and_files() {
     assert_eq!(found.dirty, None);
     // Its age is unknown too: the newest time seen is only of what could be read.
     assert_eq!(found.modified, None);
+    // What can't be read may be a repository: no history is known by construction.
+    assert_eq!(found.unpushed, None);
+    assert_eq!(found.has_stash, None);
+    assert_eq!(found.ignored_other, None);
     assert!(found.has_problem(codes::UNREADABLE_ENTRIES), "{found:#?}");
 }
 
@@ -661,4 +665,39 @@ fn app_data_is_a_standard_home_folder() {
     fs::write(app_data.join(".bb-env-setup.sh"), "echo\n").unwrap();
     assert!(d.classify(&app_data).is_none());
     assert!(find(&d.scan(), &app_data).is_none());
+}
+
+#[test]
+fn worktree_whose_git_names_another_checkout_is_a_scan_problem() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "proj-side", Some("side"));
+    // A checkout outside the scan with a worktree of its own; `proj-side` is made to point there.
+    let other = dir(&fake.root().join("elsewhere/other"));
+    fake.git(&other, &["init", "--quiet", "--initial-branch=main"]);
+    add_commit(&fake, "README.md", &other);
+    let other_wt = fake.root().join("elsewhere/other-wt");
+    fake.git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "x",
+            other_wt.to_str().unwrap(),
+        ],
+    );
+    let admin = paths::resolve(&other.join(".git/worktrees/other-wt")).unwrap();
+    fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    let scan = detector(&fake, 8).scan();
+    assert!(find(&scan, &wt).is_none());
+    let shown = paths::display(&paths::resolve(&wt).unwrap());
+    assert!(
+        scan.problems
+            .iter()
+            .any(|p| p.code == codes::WORKTREE_UNVERIFIED && p.text.contains(&shown)),
+        "{:#?}",
+        scan.problems
+    );
 }

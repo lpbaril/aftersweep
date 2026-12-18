@@ -83,8 +83,9 @@ pub mod codes {
     pub const UNVERIFIED_REMOTE_REF: &str = "unverified_remote_ref";
     /// The worktree is locked (`git worktree lock`): someone marked it as kept.
     pub const LOCKED_WORKTREE: &str = "locked_worktree";
-    /// A folder the scan looks in, or a candidate, could not be read: leftovers in it, if any,
-    /// are not listed. A scan-level problem.
+    /// A folder could not be read. Scan-level: a folder the scan looks in, or a candidate, so
+    /// leftovers in it, if any, are not listed. Item-level: the item's own folder could not be
+    /// listed (e.g. to look for an agent marker).
     pub const UNREADABLE_FOLDER: &str = "unreadable_folder";
     /// A root given with `--root` doesn't exist, isn't a folder or can't be resolved. A
     /// scan-level problem.
