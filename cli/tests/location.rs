@@ -3,8 +3,8 @@
 //! folders; path-text and mount-table rules are checked as text on every system.
 
 use aftersweep_core::location::{
-    CloudRoot, Location, LocationEnv, classify, classify_path_text, detect, linux_fs_type_location,
-    mount_fs_type,
+    CloudRoot, DetectSources, Location, LocationEnv, Mount, classify, classify_path_text, detect,
+    detect_with, linux_fs_type_location, mount_of,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,15 @@ fn root(path: &Path, provider: &str) -> CloudRoot {
     }
 }
 
+/// Detection from files under `home` only: no registry, no `/proc`, no environment folders.
+fn detect_in(home: &Path) -> LocationEnv {
+    detect_with(home, &DetectSources::default())
+}
+
+fn is_unknown(location: &Location) -> bool {
+    matches!(location, Location::Unknown { .. })
+}
+
 fn make_dir(path: &Path) -> PathBuf {
     fs::create_dir_all(path).unwrap();
     path.to_path_buf()
@@ -34,13 +43,12 @@ fn item_under_a_registered_cloud_root_is_cloud() {
     let synced = make_dir(&tmp.path().join("Synced"));
     let item = make_dir(&synced.join("project").join("worktree"));
     let outside = make_dir(&tmp.path().join("elsewhere"));
-    let env = LocationEnv {
-        cloud_roots: vec![
-            root(&tmp.path().join("gone"), "Ghost"),
-            root(&synced, "OneDrive"),
-        ],
-        wsl: false,
-    };
+    let roots = vec![
+        root(&tmp.path().join("gone"), "Ghost"),
+        root(&synced, "OneDrive"),
+    ];
+    let env = LocationEnv::new(roots.clone(), false);
+    assert!(env.problems.is_empty(), "a root that is gone is no problem");
 
     assert_eq!(classify(&item, &env), cloud("OneDrive"));
     assert_eq!(
@@ -52,8 +60,9 @@ fn item_under_a_registered_cloud_root_is_cloud() {
 
     // The nearest registered root names the provider.
     let nested = make_dir(&synced.join("Dropbox"));
-    let mut both = env.clone();
-    both.cloud_roots.push(root(&nested, "Dropbox"));
+    let mut roots = roots;
+    roots.push(root(&nested, "Dropbox"));
+    let both = LocationEnv::new(roots, false);
     assert_eq!(classify(&nested, &both), cloud("Dropbox"));
     assert_eq!(classify(&item, &both), cloud("OneDrive"));
 }
@@ -64,10 +73,7 @@ fn cloud_root_is_matched_through_links_and_letter_case() {
     let tmp = TempDir::new().unwrap();
     let synced = make_dir(&tmp.path().join("Synced"));
     make_dir(&synced.join("project"));
-    let env = LocationEnv {
-        cloud_roots: vec![root(&synced, "OneDrive")],
-        wsl: false,
-    };
+    let env = LocationEnv::new(vec![root(&synced, "OneDrive")], false);
 
     // A link from outside into the cloud folder still leads into it.
     let link = tmp.path().join("shortcut");
@@ -77,10 +83,7 @@ fn cloud_root_is_matched_through_links_and_letter_case() {
     // A root registered as a link to the cloud folder still covers it.
     let root_link = tmp.path().join("root-link");
     std::os::unix::fs::symlink(&synced, &root_link).unwrap();
-    let via_link = LocationEnv {
-        cloud_roots: vec![root(&root_link, "OneDrive")],
-        wsl: false,
-    };
+    let via_link = LocationEnv::new(vec![root(&root_link, "OneDrive")], false);
     assert_eq!(
         classify(&synced.join("project"), &via_link),
         cloud("OneDrive")
@@ -88,10 +91,8 @@ fn cloud_root_is_matched_through_links_and_letter_case() {
 
     // On a case-insensitive file system, another spelling of the root is the same folder.
     if !aftersweep_core::paths::dir_is_case_sensitive(tmp.path()).unwrap_or(true) {
-        let other_case = LocationEnv {
-            cloud_roots: vec![root(&tmp.path().join("SYNCED"), "OneDrive")],
-            wsl: false,
-        };
+        let other_case =
+            LocationEnv::new(vec![root(&tmp.path().join("SYNCED"), "OneDrive")], false);
         assert_eq!(
             classify(&synced.join("project"), &other_case),
             cloud("OneDrive")
@@ -112,8 +113,8 @@ fn macos_cloud_storage_folders_are_cloud() {
     let icloud = make_dir(&library.join("Mobile Documents/com~apple~CloudDocs/x"));
     let local = make_dir(&home.join("code/x"));
 
-    let env = detect(&home);
-    let registered: Vec<&Path> = env.cloud_roots.iter().map(|r| r.path.as_path()).collect();
+    let env = detect_in(&home);
+    let registered: Vec<&Path> = env.cloud_roots().iter().map(|r| r.path.as_path()).collect();
     assert!(registered.contains(&library.join("CloudStorage").as_path()));
     assert!(registered.contains(&library.join("Mobile Documents").as_path()));
 
@@ -149,14 +150,121 @@ fn dropbox_folder_from_its_info_file_is_cloud() {
     });
     fs::write(info_dir.join("info.json"), json.to_string()).unwrap();
 
-    let env = detect(&home);
+    let env = detect_in(&home);
     assert_eq!(classify(&personal, &env), cloud("Dropbox"));
     assert_eq!(classify(&business, &env), cloud("Dropbox"));
+    assert!(env.problems.is_empty(), "{:?}", env.problems);
 
-    // A broken info file leaves fewer roots, nothing worse.
-    fs::write(info_dir.join("info.json"), "{not json").unwrap();
-    let broken = detect(&home);
-    assert!(!broken.cloud_roots.iter().any(|r| r.provider == "Dropbox"));
+    // A broken info file is a problem, and the default ~/Dropbox stands in for it.
+    let default = make_dir(&home.join("Dropbox").join("x"));
+    for broken in ["{not json".to_string(), "x".repeat((1 << 20) + 1)] {
+        fs::write(info_dir.join("info.json"), &broken).unwrap();
+        let env = detect_in(&home);
+        assert!(
+            env.problems.iter().any(|p| p.contains("info.json")),
+            "{:?}",
+            env.problems
+        );
+        assert!(
+            env.cloud_roots()
+                .contains(&root(&home.join("Dropbox"), "Dropbox"))
+        );
+        assert_eq!(classify(&default, &env), cloud("Dropbox"));
+        assert_eq!(classify(&personal, &env), Location::Local);
+    }
+
+    // Relative paths are never taken as roots.
+    let relative = serde_json::json!({"personal": {"path": "Dropbox (Personal)"}});
+    fs::write(info_dir.join("info.json"), relative.to_string()).unwrap();
+    let env = detect_in(&home);
+    assert!(
+        !env.cloud_roots()
+            .iter()
+            .any(|r| r.path == Path::new("Dropbox (Personal)"))
+    );
+    assert!(env.problems.iter().any(|p| p.contains("absolute")));
+}
+
+#[cfg(unix)]
+#[test]
+fn onedrive_and_nextcloud_folders_from_their_configs_are_cloud() {
+    let tmp = TempDir::new().unwrap();
+    let home = make_dir(&tmp.path().join("home"));
+    let config = make_dir(&home.join(".config"));
+    let onedrive = make_dir(&home.join("Cloud/OD/x"));
+    let nextcloud = make_dir(&tmp.path().join("NC data/x"));
+    let default_onedrive = make_dir(&home.join("OneDrive/x"));
+    let default_nextcloud = make_dir(&home.join("Nextcloud/x"));
+    let commented = make_dir(&tmp.path().join("commented/x"));
+
+    make_dir(&config.join("onedrive"));
+    fs::write(
+        config.join("onedrive/config"),
+        format!(
+            "# sync_dir = \"{}\"\nsync_dir = \"~/Cloud/OD\"\nskip_file = \"~*\"\n",
+            commented.parent().unwrap().display()
+        ),
+    )
+    .unwrap();
+    make_dir(&config.join("Nextcloud"));
+    fs::write(
+        config.join("Nextcloud/nextcloud.cfg"),
+        format!(
+            "[Accounts]\n0\\Folders\\1\\localPath={}/\n0\\Folders\\2\\localPath=relative\n",
+            nextcloud.parent().unwrap().display()
+        ),
+    )
+    .unwrap();
+
+    let env = detect_in(&home);
+    assert_eq!(classify(&onedrive, &env), cloud("OneDrive"));
+    assert_eq!(classify(&default_onedrive, &env), cloud("OneDrive"));
+    assert_eq!(classify(&nextcloud, &env), cloud("Nextcloud"));
+    assert_eq!(classify(&default_nextcloud, &env), cloud("Nextcloud"));
+    assert_eq!(classify(&commented, &env), Location::Local);
+    assert!(env.problems.iter().any(|p| p.contains("relative")));
+
+    // `$XDG_CONFIG_HOME` is where the configs are looked for when given.
+    let elsewhere = make_dir(&tmp.path().join("xdg"));
+    let env = detect_with(
+        &home,
+        &DetectSources {
+            config_home: Some(elsewhere),
+            ..DetectSources::default()
+        },
+    );
+    assert_eq!(classify(&onedrive, &env), Location::Local);
+}
+
+#[cfg(unix)]
+#[test]
+fn root_that_cannot_be_examined_makes_every_path_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("file.txt");
+    fs::write(&file, "x").unwrap();
+    let item = make_dir(&tmp.path().join("code"));
+    // Not "not found": a folder can't be inside a file.
+    let env = LocationEnv::new(vec![root(&file.join("Synced"), "OneDrive")], false);
+    assert_eq!(env.problems.len(), 1, "{:?}", env.problems);
+    assert!(is_unknown(&classify(&item, &env)));
+}
+
+#[cfg(windows)]
+#[test]
+fn google_drive_default_folders_are_cloud_on_windows() {
+    let tmp = TempDir::new().unwrap();
+    let home = make_dir(&tmp.path().join("home"));
+    let mirror = make_dir(&home.join("My Drive").join("x"));
+    let old = make_dir(&home.join("Google Drive").join("x"));
+    let env = detect_in(&home);
+    assert_eq!(classify(&mirror, &env), cloud("Google Drive"));
+    assert_eq!(classify(&old, &env), cloud("Google Drive"));
+}
+
+#[test]
+fn detecting_on_this_computer_does_not_panic() {
+    let tmp = TempDir::new().unwrap();
+    let _ = detect(tmp.path());
 }
 
 #[test]
@@ -168,7 +276,7 @@ fn local_folder_is_local() {
 
     assert_eq!(classify(&item, &LocationEnv::default()), Location::Local);
     assert_eq!(
-        classify(&item.join("file.txt"), &detect(&home)),
+        classify(&item.join("file.txt"), &detect_in(&home)),
         Location::Local
     );
 }
@@ -177,10 +285,7 @@ fn local_folder_is_local() {
 fn path_that_cannot_be_resolved_is_unknown() {
     let tmp = TempDir::new().unwrap();
     let missing = tmp.path().join("missing").join("x");
-    assert!(matches!(
-        classify(&missing, &LocationEnv::default()),
-        Location::Unknown { .. }
-    ));
+    assert!(is_unknown(&classify(&missing, &LocationEnv::default())));
 }
 
 #[test]
@@ -237,10 +342,7 @@ fn unc_and_wsl_paths_are_not_local() {
 
 #[test]
 fn mnt_drive_inside_wsl_is_not_local() {
-    let wsl = LocationEnv {
-        cloud_roots: Vec::new(),
-        wsl: true,
-    };
+    let wsl = LocationEnv::new(Vec::new(), true);
     assert_eq!(classify(Path::new("/mnt/c/x"), &wsl), Location::Wsl);
     assert_eq!(classify(Path::new("/mnt/D"), &wsl), Location::Wsl);
     // Outside WSL `/mnt/c` is an ordinary folder name (and missing here).
@@ -293,7 +395,7 @@ fn mount_table_gives_the_file_system_of_the_deepest_mount() {
 33 22 0:28 / /mnt/c rw - drvfs C:\\134 rw
 34 22 0:29 / /srv rw shared:5 master:2 - cifs //server/share rw
 ";
-    let fs_type = |path: &str| mount_fs_type(mountinfo, path.as_bytes());
+    let fs_type = |path: &str| mount_of(mountinfo, path.as_bytes()).map(|m| m.fs_type);
     assert_eq!(fs_type("/home/me/x").as_deref(), Some("ext4"));
     assert_eq!(fs_type("/").as_deref(), Some("ext4"));
     assert_eq!(fs_type("/home/me/remote/x").as_deref(), Some("fuse.sshfs"));
@@ -304,7 +406,19 @@ fn mount_table_gives_the_file_system_of_the_deepest_mount() {
     assert_eq!(fs_type("/mnt/c/Users").as_deref(), Some("drvfs"));
     // Optional fields before the separator are skipped.
     assert_eq!(fs_type("/srv/x").as_deref(), Some("cifs"));
-    assert_eq!(mount_fs_type(b"garbage\n", b"/x"), None);
+    assert_eq!(mount_of(b"garbage\n", b"/x"), None);
+    // The device lets callers notice a mount hidden by a later mount on a parent folder.
+    assert_eq!(
+        mount_of(mountinfo, b"/srv/x"),
+        Some(Mount {
+            fs_type: "cifs".to_string(),
+            device: Some((0, 29)),
+        })
+    );
+    assert_eq!(
+        mount_of(mountinfo, b"/x").and_then(|m| m.device),
+        Some((8, 1))
+    );
 }
 
 #[test]
