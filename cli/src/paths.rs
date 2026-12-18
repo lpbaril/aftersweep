@@ -56,8 +56,9 @@ pub fn is_link_or_reparse(path: &Path) -> io::Result<bool> {
 /// the way to `dir` are followed). macOS asks `pathconf(_PC_CASE_SENSITIVE)`. Linux goes by the
 /// file system type: known case-insensitive ones (vfat, exfat, SMB, NTFS, HFS, WSL's `/mnt/c`) are
 /// insensitive, known case-sensitive ones are unless the folder has the casefold attribute, and any
-/// other type is an error. Windows reads the per-directory flag. An error means "not known": callers should then compare names as case-insensitive (the
-/// safe direction, and the Windows default) and keep the error as a problem.
+/// other type is an error. Windows reads the per-directory flag. An error means "not known":
+/// callers should then compare names as case-insensitive (the safe direction, and the Windows
+/// default) and keep the error as a problem.
 pub fn dir_is_case_sensitive(dir: &Path) -> io::Result<bool> {
     sys::dir_is_case_sensitive(dir)
 }
@@ -451,7 +452,8 @@ fn linux_fs_case(magic: u64, wsl: bool) -> Option<LinuxFsCase> {
         | 0xFF53_4D42 // cifs
         | 0xFE53_4D42 // smb2
         | 0x517B // smb
-        | 0x5346_544E // ntfs3, ntfs
+        | 0x7366_746E // ntfs3 (also loaded for the "ntfs" type since Linux 6.9)
+        | 0x5346_544E // the old read-only ntfs driver
         | 0x482B // hfsplus
         | 0x4244 // hfs
         => Some(LinuxFsCase::Insensitive),
@@ -539,9 +541,10 @@ mod sys {
         if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs_info) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // `f_type` is signed on glibc and unsigned on musl.
+        // `f_type` is a signed word on glibc (32 bits on 32-bit systems) and unsigned on musl.
+        // Every magic fits in 32 bits, so going through `u32` never sign-extends one.
         #[allow(clippy::unnecessary_cast)]
-        let magic = fs_info.f_type as u64;
+        let magic = fs_info.f_type as u32 as u64;
         let wsl = ["WSLInterop", "WSLInterop-late"]
             .iter()
             .any(|name| Path::new("/proc/sys/fs/binfmt_misc").join(name).exists());
@@ -738,6 +741,7 @@ mod tests {
             (0x2011_BAB0, Insensitive),
             (0xFF53_4D42, Insensitive),
             (0xFE53_4D42, Insensitive),
+            (0x7366_746E, Insensitive),
             (0x5346_544E, Insensitive),
         ] {
             assert_eq!(linux_fs_case(magic, false), Some(case), "{magic:#x}");

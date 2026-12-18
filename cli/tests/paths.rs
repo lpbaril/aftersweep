@@ -209,7 +209,13 @@ fn paths_longer_than_max_path_work() {
     assert_ne!(Identity::of(&deep).unwrap(), Identity::of(&file).unwrap());
     assert!(paths::same_path(&deep.join("..").join(deep.file_name().unwrap()), &deep).unwrap());
     assert!(!paths::is_link_or_reparse(&deep).unwrap());
-    paths::dir_is_case_sensitive(&deep).unwrap();
+    // The long path must not break the call. On Linux a temp folder on a file system whose case
+    // rules aren't known (NFS, FUSE, virtiofs) is an error naming the type, which is fine here.
+    match paths::dir_is_case_sensitive(&deep) {
+        Ok(_) => {}
+        Err(e) if cfg!(target_os = "linux") && e.to_string().contains("file system type") => {}
+        Err(e) => panic!("case check failed on a long path: {e}"),
+    }
     let size = paths::dir_size(tmp.path());
     assert!(
         size.unreadable.is_empty(),
