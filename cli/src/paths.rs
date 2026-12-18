@@ -53,9 +53,10 @@ pub fn is_link_or_reparse(path: &Path) -> io::Result<bool> {
 }
 
 /// Whether names inside `dir` are case-sensitive, as that directory's file system says (links on
-/// the way to `dir` are followed). macOS asks `pathconf(_PC_CASE_SENSITIVE)`; Linux is
-/// case-sensitive unless the folder has the casefold attribute; Windows reads the per-directory
-/// flag. An error means "not known": callers should then compare names as case-insensitive (the
+/// the way to `dir` are followed). macOS asks `pathconf(_PC_CASE_SENSITIVE)`. Linux goes by the
+/// file system type: known case-insensitive ones (vfat, exfat, SMB, NTFS, HFS, WSL's `/mnt/c`) are
+/// insensitive, known case-sensitive ones are unless the folder has the casefold attribute, and any
+/// other type is an error. Windows reads the per-directory flag. An error means "not known": callers should then compare names as case-insensitive (the
 /// safe direction, and the Windows default) and keep the error as a problem.
 pub fn dir_is_case_sensitive(dir: &Path) -> io::Result<bool> {
     sys::dir_is_case_sensitive(dir)
@@ -66,9 +67,15 @@ pub fn same_path(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(Identity::of(a)? == Identity::of(b)?)
 }
 
-/// `path` for people: control and invisible formatting characters (as `UntrustedText.isControl` in
-/// the Mac app) become `\u{..}`; bytes that aren't UTF-8 on Unix become `\x..`; unpaired surrogates
-/// on Windows become `\u{d8..}`. Never used to find the path again: that is what [`lossless`] is for.
+/// `path` for people, one-to-one (two different paths never look the same), with nothing that
+/// can move the cursor, change colours or reorder text. Characters in `UntrustedText.isControl`
+/// (Unicode Cc, Cf, Zl, Zp) become `<E>u{1b}`, and the escape introducer `<E>` itself is doubled:
+/// - Unix: `<E>` is `\`, as in Swift's `UntrustedText.escape`, so a literal `\` shows as `\\`.
+///   Bytes that aren't UTF-8 become `\xff`.
+/// - Windows: `\` is the separator (it can't occur inside a name), so `<E>` is `^`: a literal `^`
+///   shows as `^^`, an unpaired surrogate as `^u{d800}`.
+///
+/// Never used to find the path again: that is what [`lossless`] is for.
 pub fn display(path: &Path) -> String {
     let mut out = String::new();
     #[cfg(unix)]
@@ -79,7 +86,7 @@ pub fn display(path: &Path) -> String {
                 push_shown(&mut out, c);
             }
             for b in chunk.invalid() {
-                out.push_str(&format!("\\x{b:02x}"));
+                out.push_str(&format!("{ESCAPE}x{b:02x}"));
             }
         }
     }
@@ -89,16 +96,25 @@ pub fn display(path: &Path) -> String {
         for unit in char::decode_utf16(path.as_os_str().encode_wide()) {
             match unit {
                 Ok(c) => push_shown(&mut out, c),
-                Err(e) => out.push_str(&format!("\\u{{{:x}}}", e.unpaired_surrogate())),
+                Err(e) => out.push_str(&format!("{ESCAPE}u{{{:x}}}", e.unpaired_surrogate())),
             }
         }
     }
     out
 }
 
+/// The escape introducer of [`display`]; see there.
+#[cfg(unix)]
+const ESCAPE: char = '\\';
+#[cfg(windows)]
+const ESCAPE: char = '^';
+
 fn push_shown(out: &mut String, c: char) {
-    if is_control(c) {
-        out.extend(c.escape_unicode());
+    if c == ESCAPE {
+        out.push(ESCAPE);
+        out.push(ESCAPE);
+    } else if is_control(c) {
+        out.push_str(&format!("{ESCAPE}u{{{:x}}}", c as u32));
     } else {
         out.push(c);
     }
@@ -230,7 +246,8 @@ mod b64_utf16 {
     }
 }
 
-/// What [`dir_size`] found.
+/// What [`dir_size`] found. Nothing is left out silently: whatever is not in `bytes` is listed in
+/// `unreadable` or `skipped`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SizeResult {
     /// Bytes on disk of everything counted: allocated blocks on Unix (so sparse files count what
@@ -238,13 +255,17 @@ pub struct SizeResult {
     pub bytes: u64,
     /// Folders and entries that could not be read; their contents are not in `bytes`.
     pub unreadable: Vec<PathBuf>,
+    /// What was not entered or counted on purpose: links, junctions, mount points and every other
+    /// reparse point (cloud placeholders, deduplicated files, WSL links), and anything on another
+    /// volume. A link or reparse point given as the root is listed here itself.
+    pub skipped: Vec<PathBuf>,
 }
 
-/// Size of everything under `path`. Links and reparse points are never followed and count 0 bytes
-/// (a link given as `path` too); folders on another volume (device on Unix, volume serial on
-/// Windows) are skipped. Folders themselves count 0 bytes; hard-linked files count once per name,
-/// as in the Mac app. An entry that can't be read goes into `unreadable` and the walk goes on; a
-/// `path` that can't be read is the only entry there, with 0 bytes.
+/// Size of everything under `path`. Links and reparse points are never followed and never counted;
+/// folders and files on another volume (device on Unix, volume serial on Windows) are not entered;
+/// both kinds are listed in `skipped`. Folders themselves count 0 bytes; hard-linked files count
+/// once per name, as in the Mac app. An entry that can't be read goes into `unreadable` and the walk
+/// goes on; a `path` that can't be read is the only entry there, with 0 bytes.
 pub fn dir_size(path: &Path) -> SizeResult {
     let mut result = SizeResult::default();
     let root = match fs::symlink_metadata(path) {
@@ -255,6 +276,7 @@ pub fn dir_size(path: &Path) -> SizeResult {
         }
     };
     if link_or_reparse(&root) {
+        result.skipped.push(path.to_path_buf());
         return result;
     }
     if !root.is_dir() {
@@ -284,16 +306,17 @@ pub fn dir_size(path: &Path) -> SizeResult {
                 continue;
             };
             if link_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
+                result.skipped.push(child);
+            } else if meta.is_dir() {
                 match sys::volume(&child, &meta) {
                     Ok(v) if v == volume => pending.push(child),
-                    Ok(_) => {}
+                    Ok(_) => result.skipped.push(child),
                     Err(_) => result.unreadable.push(child),
                 }
             } else if sys::file_on_volume(&meta, volume) {
                 result.bytes = result.bytes.saturating_add(on_disk(&meta));
+            } else {
+                result.skipped.push(child);
             }
         }
     }
@@ -334,6 +357,10 @@ fn on_disk(meta: &fs::Metadata) -> u64 {
 #[cfg(any(windows, test))]
 fn plain_form(verbatim: &str) -> Option<String> {
     let (plain, rest) = if let Some(rest) = verbatim.strip_prefix(r"\\?\UNC\") {
+        // At least a server and a share.
+        if rest.split('\\').count() < 2 {
+            return None;
+        }
         (format!(r"\\{rest}"), rest)
     } else {
         let rest = verbatim.strip_prefix(r"\\?\")?;
@@ -387,6 +414,50 @@ fn reserved_device_name(name: &str) -> bool {
     (prefix == "COM" || prefix == "LPT")
         && matches!(digit, Some('0'..='9' | '¹' | '²' | '³'))
         && chars.next().is_none()
+}
+
+/// How a Linux file system compares names.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxFsCase {
+    /// Case-sensitive, unless the folder has the casefold attribute (ext4, f2fs, tmpfs, bcachefs).
+    SensitiveUnlessCasefold,
+    Insensitive,
+}
+
+/// The case rule of a Linux file system from its `statfs` magic number (`linux/magic.h`); `None`
+/// when it is not known. 9p is WSL's `/mnt/c` (drvfs) only when running under WSL.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn linux_fs_case(magic: u64, wsl: bool) -> Option<LinuxFsCase> {
+    const V9FS: u64 = 0x0102_1997;
+    match magic {
+        0xEF53 // ext2, ext3, ext4
+        | 0x5846_5342 // xfs
+        | 0x9123_683E // btrfs
+        | 0x0102_1994 // tmpfs
+        | 0x8584_58F6 // ramfs
+        | 0xF2F5_2010 // f2fs
+        | 0x2FC1_2FC1 // zfs
+        | 0x794C_7630 // overlayfs
+        | 0xCA45_1A4E // bcachefs
+        | 0x5265_4973 // reiserfs
+        | 0x3153_464A // jfs
+        | 0x3434 // nilfs2
+        | 0xF15F // ecryptfs
+        | 0x7371_7368 // squashfs
+        => Some(LinuxFsCase::SensitiveUnlessCasefold),
+        0x4D44 // vfat, msdos
+        | 0x2011_BAB0 // exfat
+        | 0xFF53_4D42 // cifs
+        | 0xFE53_4D42 // smb2
+        | 0x517B // smb
+        | 0x5346_544E // ntfs3, ntfs
+        | 0x482B // hfsplus
+        | 0x4244 // hfs
+        => Some(LinuxFsCase::Insensitive),
+        V9FS if wsl => Some(LinuxFsCase::Insensitive),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -447,6 +518,7 @@ mod sys {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn dir_is_case_sensitive(dir: &Path) -> io::Result<bool> {
+        use super::{LinuxFsCase, linux_fs_case};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         /// `FS_CASEFOLD_FL` from `linux/fs.h`.
         const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
@@ -460,6 +532,29 @@ mod sys {
         }
         // SAFETY: `fd` was just opened here and nothing else owns it.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        // SAFETY: `statfs` is a plain C struct, for which all zero bytes are a valid value.
+        let mut fs_info: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is open; `fs_info` is a writable `statfs`.
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs_info) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // `f_type` is signed on glibc and unsigned on musl.
+        #[allow(clippy::unnecessary_cast)]
+        let magic = fs_info.f_type as u64;
+        let wsl = ["WSLInterop", "WSLInterop-late"]
+            .iter()
+            .any(|name| Path::new("/proc/sys/fs/binfmt_misc").join(name).exists());
+        match linux_fs_case(magic, wsl) {
+            Some(LinuxFsCase::Insensitive) => return Ok(false),
+            Some(LinuxFsCase::SensitiveUnlessCasefold) => {}
+            None => {
+                return Err(io::Error::other(format!(
+                    "case rules of file system type {magic:#x} are not known"
+                )));
+            }
+        }
+
         let mut attrs: libc::c_int = 0;
         // SAFETY: FS_IOC_GETFLAGS writes one int through the pointer, which points at `attrs`.
         let r = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut attrs) };
@@ -491,55 +586,34 @@ mod sys {
     use std::fs;
     use std::io;
     use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
-    use std::ptr;
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_CASE_SENSITIVE_INFORMATION, FileCaseSensitiveInformation, NtQueryInformationFile,
     };
-    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, RtlNtStatusToDosError};
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
-        GetFileInformationByHandleEx, OPEN_EXISTING,
+        GetFileInformationByHandleEx,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     use windows_sys::Win32::System::SystemServices::FILE_CS_FLAG_CASE_SENSITIVE_DIR;
 
     /// Opens `path` to read its attributes only (files and folders alike). With `follow` false a
-    /// final reparse point is opened itself, never its target.
-    fn open(path: &Path, follow: bool) -> io::Result<OwnedHandle> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path contains a NUL character",
-            ));
-        }
-        wide.push(0);
+    /// final reparse point is opened itself, never its target. std opens it, so paths longer than
+    /// `MAX_PATH` work (std adds the `\\?\` prefix where needed).
+    fn open(path: &Path, follow: bool) -> io::Result<fs::File> {
         let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
         if !follow {
             flags |= FILE_FLAG_OPEN_REPARSE_POINT;
         }
-        // SAFETY: `wide` is NUL-terminated and outlives the call; the security attributes and
-        // template handle may be null.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                flags,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `handle` was just opened here and nothing else owns or closes it.
-        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(flags)
+            .open(path)
     }
 
     pub fn identity(path: &Path) -> io::Result<Identity> {
@@ -569,7 +643,7 @@ mod sys {
         identity(path).map(|id| id.volume)
     }
 
-    /// A file can only be on another volume through a reparse point, and those are skipped.
+    /// A file can only be on another volume through a reparse point, and those are skipped before.
     pub fn file_on_volume(_meta: &fs::Metadata, _volume: u64) -> bool {
         true
     }
@@ -628,6 +702,8 @@ mod tests {
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\x",
             r"\\?\Volume{12345678-0000-0000-0000-000000000000}\x",
             r"C:\already\plain",
+            r"\\?\UNC\",
+            r"\\?\UNC\server",
         ] {
             assert_eq!(plain_form(kept), None, "{kept}");
         }
@@ -648,5 +724,33 @@ mod tests {
         for c in ['a', ' ', 'é', '\u{a0}', '\u{2027}', '\u{2030}', '🙂'] {
             assert!(!is_control(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn linux_case_rules_follow_the_file_system_type() {
+        use LinuxFsCase::*;
+        for (magic, case) in [
+            (0xEF53, SensitiveUnlessCasefold),
+            (0x9123_683E, SensitiveUnlessCasefold),
+            (0x0102_1994, SensitiveUnlessCasefold),
+            (0x794C_7630, SensitiveUnlessCasefold),
+            (0x4D44, Insensitive),
+            (0x2011_BAB0, Insensitive),
+            (0xFF53_4D42, Insensitive),
+            (0xFE53_4D42, Insensitive),
+            (0x5346_544E, Insensitive),
+        ] {
+            assert_eq!(linux_fs_case(magic, false), Some(case), "{magic:#x}");
+            assert_eq!(
+                linux_fs_case(magic, true),
+                Some(case),
+                "{magic:#x} under WSL"
+            );
+        }
+        // 9p is WSL's /mnt/c under WSL, and unknown anywhere else; FUSE and NFS are unknown.
+        assert_eq!(linux_fs_case(0x0102_1997, true), Some(Insensitive));
+        assert_eq!(linux_fs_case(0x0102_1997, false), None);
+        assert_eq!(linux_fs_case(0x6573_5546, false), None);
+        assert_eq!(linux_fs_case(0x6969, false), None);
     }
 }

@@ -172,17 +172,62 @@ fn size_does_not_follow_symlink_loop() {
     assert_eq!(size.bytes, own);
     assert!(size.bytes < 1 << 20);
 
-    // A link given as the root is not followed either.
-    assert_eq!(paths::dir_size(&a.join("loop")).bytes, 0);
+    // Nothing is left out silently: every link not followed is listed.
+    let mut skipped = size.skipped.clone();
+    skipped.sort();
+    let mut expected = vec![a.join("big-link"), a.join("loop")];
+    #[cfg(windows)]
+    expected.push(a.join("junction-loop"));
+    expected.sort();
+    assert_eq!(skipped, expected);
+
+    // A link given as the root is not followed either, and is listed itself.
+    let root_link = paths::dir_size(&a.join("loop"));
+    assert_eq!(root_link.bytes, 0);
+    assert!(root_link.unreadable.is_empty());
+    assert_eq!(root_link.skipped, vec![a.join("loop")]);
+    #[cfg(windows)]
+    assert_eq!(
+        paths::dir_size(&a.join("junction-loop")).skipped,
+        vec![a.join("junction-loop")]
+    );
 }
 
 #[test]
-fn size_of_a_missing_folder_is_unreadable_never_zero_and_clean() {
+fn paths_longer_than_max_path_work() {
+    let tmp = TempDir::new().unwrap();
+    let mut deep = tmp.path().to_path_buf();
+    for i in 0..6 {
+        deep.push(format!("{i}-{}", "d".repeat(50)));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let file = deep.join("file");
+    fs::write(&file, vec![3u8; 5_000]).unwrap();
+    assert!(deep.as_os_str().len() > 300);
+
+    assert_eq!(Identity::of(&deep).unwrap(), Identity::of(&deep).unwrap());
+    assert_ne!(Identity::of(&deep).unwrap(), Identity::of(&file).unwrap());
+    assert!(paths::same_path(&deep.join("..").join(deep.file_name().unwrap()), &deep).unwrap());
+    assert!(!paths::is_link_or_reparse(&deep).unwrap());
+    paths::dir_is_case_sensitive(&deep).unwrap();
+    let size = paths::dir_size(tmp.path());
+    assert!(
+        size.unreadable.is_empty(),
+        "unreadable: {:?}",
+        size.unreadable
+    );
+    assert!(size.skipped.is_empty(), "skipped: {:?}", size.skipped);
+    assert_eq!(size.bytes, on_disk(&file));
+}
+
+#[test]
+fn size_of_a_missing_folder_is_reported_unreadable() {
     let tmp = TempDir::new().unwrap();
     let missing = tmp.path().join("missing");
     let size = paths::dir_size(&missing);
     assert_eq!(size.bytes, 0);
     assert_eq!(size.unreadable, vec![missing]);
+    assert!(size.skipped.is_empty());
 }
 
 #[cfg(unix)]
@@ -234,7 +279,7 @@ fn invalid_unicode_path_is_displayed_escaped_and_kept_lossless() {
         .chain("-name".encode_utf16())
         .collect();
     let name = OsString::from_wide(&wide);
-    assert_eq!(paths::display(Path::new(&name)), "bad-\\u{d800}-name");
+    assert_eq!(paths::display(Path::new(&name)), "bad-^u{d800}-name");
     let json = assert_lossless_round_trip(Path::new(&name), "utf16_b64");
     assert_eq!(json["utf16_b64"], "YgBhAGQALQAA2C0AbgBhAG0AZQA=");
 
@@ -248,7 +293,7 @@ fn invalid_unicode_path_is_displayed_escaped_and_kept_lossless() {
         .map(|e| e.unwrap().path())
         .find(|p| p.file_name() == Some(name.as_os_str()))
         .expect("the file is listed, never dropped");
-    assert!(paths::display(&listed).ends_with("\\bad-\\u{d800}-name"));
+    assert!(paths::display(&listed).ends_with("\\bad-^u{d800}-name"));
     assert_lossless_round_trip(&listed, "utf16_b64");
     assert_eq!(
         paths::dir_size(tmp.path()).unreadable,
@@ -264,7 +309,8 @@ fn control_characters_are_escaped_in_display() {
     let shown = paths::display(Path::new(name));
     assert_eq!(
         shown,
-        "evil\\u{1b}[31mred\\u{202e}x\\u{2028}y\\u{2029}z é\\u{9}w\\u{7f}\\u{85}\\u{200d}"
+        r"evil\u{1b}[31mred\u{202e}x\u{2028}y\u{2029}z é\u{9}w\u{7f}\u{85}\u{200d}"
+            .replace('\\', ESCAPE)
     );
     assert!(!shown.chars().any(|c| c.is_control()));
 
@@ -283,6 +329,53 @@ fn control_characters_are_escaped_in_display() {
         assert!(shown.ends_with("/evil\\u{1b}[31mred"), "{shown}");
         assert!(!shown.contains('\x1b'));
         assert_lossless_round_trip(&listed, "utf8");
+    }
+}
+
+/// The escape introducer of `paths::display`: `\` on Unix, `^` on Windows (where `\` separates).
+#[cfg(unix)]
+const ESCAPE: &str = "\\";
+#[cfg(windows)]
+const ESCAPE: &str = "^";
+
+#[test]
+fn display_is_one_to_one() {
+    // The escape introducer is itself escaped, so escaped text never looks like what it stands for.
+    let literal = paths::display(Path::new(&format!("a{ESCAPE}u{{1b}}")));
+    let real = paths::display(Path::new("a\x1b"));
+    assert_ne!(literal, real);
+    assert_eq!(literal, format!("a{ESCAPE}{ESCAPE}u{{1b}}"));
+    assert_eq!(real, format!("a{ESCAPE}u{{1b}}"));
+    assert_eq!(
+        paths::display(Path::new(&format!("{ESCAPE}{ESCAPE}"))),
+        ESCAPE.repeat(4)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // Swift's `UntrustedText.escape` doubles backslashes the same way.
+        assert_eq!(paths::display(Path::new(r"a\b")), r"a\\b");
+        assert_ne!(
+            paths::display(Path::new(OsStr::from_bytes(b"a\xff"))),
+            paths::display(Path::new(OsStr::from_bytes(b"a\\xff")))
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        // `x` + an unpaired surrogate, against a folder `x` holding a folder named `u{d800}`.
+        let surrogate = OsString::from_wide(&[u16::from(b'x'), 0xD800]);
+        let nested = Path::new("x").join("u{d800}");
+        assert_eq!(paths::display(Path::new(&surrogate)), "x^u{d800}");
+        assert_eq!(paths::display(&nested), r"x\u{d800}");
+        assert_ne!(
+            paths::display(Path::new(&surrogate)),
+            paths::display(&nested)
+        );
+        // Separators are shown as they are.
+        assert_eq!(paths::display(Path::new(r"C:\a\b")), r"C:\a\b");
     }
 }
 
