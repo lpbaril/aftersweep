@@ -433,6 +433,35 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (String, u64, SystemTime, Vec<u8>)
     found
 }
 
+/// The fake home's git starts nothing in the background: `commit` would otherwise spawn
+/// `git maintenance run --auto --detach`, which can add and remove files in `.git` after the
+/// command returned, while [`scan_changes_nothing`] lists and ages every file.
+#[test]
+fn test_git_starts_no_background_maintenance() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("code/app");
+    fs::write(repo.join("README.md"), "changed\n").unwrap();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["commit", "-q", "-am", "change"])
+        .env("GIT_CONFIG_GLOBAL", fake.git_config())
+        .env("GIT_CONFIG_SYSTEM", fake.git_config())
+        .env("GIT_AUTHOR_NAME", "Test Author")
+        .env("GIT_AUTHOR_EMAIL", "author@example.com")
+        .env("GIT_COMMITTER_NAME", "Test Author")
+        .env("GIT_COMMITTER_EMAIL", "author@example.com")
+        .env("GIT_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let trace = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !trace.contains("maintenance") && !trace.contains(" gc "),
+        "{trace}"
+    );
+}
+
 #[test]
 fn scan_changes_nothing() {
     let fake = FakeHome::new();

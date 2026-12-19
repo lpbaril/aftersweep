@@ -8,6 +8,11 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
+/// The test git's global and system config: no background maintenance or gc, no fsmonitor daemon.
+pub const TEST_GIT_CONFIG: &str = "[maintenance]\n\tauto = false\n\
+    [gc]\n\tauto = 0\n\tautoDetach = false\n\
+    [core]\n\tfsmonitor = false\n";
+
 pub struct FakeHome {
     dir: TempDir,
     git_config: PathBuf,
@@ -16,9 +21,12 @@ pub struct FakeHome {
 impl FakeHome {
     pub fn new() -> FakeHome {
         let dir = TempDir::new().expect("create temp folder");
-        // Empty global and system git config, so nothing from the real machine leaks in.
-        let git_config = dir.path().join("empty-gitconfig");
-        fs::write(&git_config, "").unwrap();
+        // The test git's own global and system config, so nothing from the real machine leaks in.
+        // It only switches off what git would otherwise start in the background: `commit` spawns
+        // `git maintenance run --auto --detach`, which can create and remove files in `.git` after
+        // the command has returned, so a test that lists or ages every file could see one vanish.
+        let git_config = dir.path().join("test-gitconfig");
+        fs::write(&git_config, TEST_GIT_CONFIG).unwrap();
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
         FakeHome { dir, git_config }
@@ -91,7 +99,8 @@ impl FakeHome {
         }
     }
 
-    /// Runs the plain test git (fixed identity, empty global and system config) and checks it succeeded.
+    /// Runs the plain test git (fixed identity, [`TEST_GIT_CONFIG`] as global and system config) and
+    /// checks it succeeded.
     pub fn git(&self, dir: &Path, args: &[&str]) {
         let output = self.git_unchecked(dir, args);
         assert!(
@@ -128,7 +137,7 @@ impl FakeHome {
             .expect("run git")
     }
 
-    /// The empty file used as the test git's global and system config.
+    /// The file used as the test git's global and system config ([`TEST_GIT_CONFIG`]).
     pub fn git_config(&self) -> &Path {
         &self.git_config
     }
