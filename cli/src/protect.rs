@@ -3,7 +3,8 @@
 //! git: recordings, consent forms. Every path they name is protected, and so is every candidate
 //! that is, is inside, or holds one. Candidates are also refused for what they hold: a nested
 //! repository, a submodule or gitlink, a clone serving worktrees elsewhere. A check that can't
-//! finish refuses too. Nothing here changes anything; docs are only read, with Swift's limits.
+//! finish adds `cannot_check`: the candidate stays listed and needs a person (Ruling R19b).
+//! Nothing here changes anything; docs are only read, with Swift's limits.
 
 use crate::detect::{git_failed, path_from_git, read_small_file, run};
 use crate::git::{Git, nul_fields};
@@ -26,6 +27,10 @@ const SKIPPED_DIRECTORIES: [&str; 6] = ["node_modules", ".git", "target", "build
 /// How many levels below a candidate's top the search for nested repositories goes. A folder
 /// deeper than that is not searched: the candidate can't be checked (`cannot_check`).
 pub const NESTED_SEARCH_DEPTH: usize = 64;
+/// How many entries the search inside one candidate looks at before it stops (`cannot_check`).
+/// Far above Swift's largest walk limit (5,000 Markdown files), so that ordinary build output
+/// (a large `node_modules` holds a few hundred thousand entries) is searched to the end.
+pub const NESTED_SEARCH_ENTRIES: usize = 2_000_000;
 /// The longest quoted path looked for (characters) before its quote counts as not closed.
 const MAX_QUOTED: usize = 4096;
 
@@ -35,6 +40,8 @@ pub struct ProjectDataGuard {
     entries: Vec<Entry>,
     listing: Vec<Protected>,
     problems: Vec<Problem>,
+    /// Main checkouts some of whose files couldn't be read, with the first such problem.
+    unread: Vec<(PathBuf, Option<Identity>, Problem)>,
 }
 
 #[derive(Debug)]
@@ -56,7 +63,8 @@ struct NamedBy {
 pub(crate) struct Matched {
     /// The files naming what the path is, is inside or holds (after R22), absolute.
     pub named_in: Vec<PathBuf>,
-    /// Indexes of every named path the path is, is inside or holds (before R22).
+    /// Indexes of the named paths the path is, is inside or holds through at least one file
+    /// R22 leaves (the ones that protect it).
     pub touched: Vec<usize>,
 }
 
@@ -66,13 +74,19 @@ impl ProjectDataGuard {
     /// read is in [`problems`](ProjectDataGuard::problems).
     pub fn read(home: &Path, projects: &[PathBuf]) -> ProjectDataGuard {
         let mut problems = Vec::new();
+        let mut unread = Vec::new();
         let home = paths::resolve(home).unwrap_or_else(|_| home.to_path_buf());
         let mut order: Vec<PathBuf> = Vec::new();
         let mut by: HashMap<PathBuf, Vec<NamedBy>> = HashMap::new();
         for project in projects {
             let owner = paths::resolve(project).unwrap_or_else(|_| project.clone());
             let project_id = Identity::of(&owner).ok();
-            for (file, text) in project_texts(&owner, &mut problems) {
+            let before = problems.len();
+            let texts = project_texts(&owner, &mut problems);
+            if let Some(first) = problems.get(before) {
+                unread.push((owner.clone(), project_id, first.clone()));
+            }
+            for (file, text) in texts {
                 for path in named_paths(&text, &home) {
                     let list = by.entry(path.clone()).or_insert_with(|| {
                         order.push(path);
@@ -103,6 +117,7 @@ impl ProjectDataGuard {
             .iter()
             .map(|(path, e)| Protected {
                 path: path.clone(),
+                named: vec![path.clone()],
                 named_in: e.named.iter().map(|n| n.project.join(&n.file)).collect(),
                 refused: None,
             })
@@ -111,6 +126,7 @@ impl ProjectDataGuard {
             entries: entries.into_iter().map(|(_, e)| e).collect(),
             listing,
             problems,
+            unread,
         }
     }
 
@@ -150,7 +166,6 @@ impl ProjectDataGuard {
             if !holds_c && !in_c {
                 continue;
             }
-            matched.touched.push(i);
             let exempt = holds_c
                 && !in_c
                 && project
@@ -160,7 +175,11 @@ impl ProjectDataGuard {
                 (Some((_, Some(root))), Some(id)) => *root == id,
                 _ => false,
             };
+            let before = files.len();
             files.extend(e.named.iter().filter(|n| !(exempt && own(n))));
+            if files.len() > before {
+                matched.touched.push(i);
+            }
         }
         let mut named: Vec<NamedBy> = files.into_iter().cloned().collect();
         sort_named(&mut named);
@@ -169,7 +188,21 @@ impl ProjectDataGuard {
         matched
     }
 
-    /// The named paths no candidate was, was inside or held, listed as themselves.
+    /// The named path with index `i` (from [`Matched::touched`]).
+    pub(crate) fn named_path(&self, i: usize) -> &Path {
+        &self.listing[i].path
+    }
+
+    /// The problem reading the files of `project` (a main checkout), if some couldn't be read.
+    pub(crate) fn unread_problem(&self, project: &Path) -> Option<&Problem> {
+        let id = Identity::of(project).ok();
+        self.unread
+            .iter()
+            .find(|(path, pid, _)| path == project || (id.is_some() && *pid == id))
+            .map(|(_, _, problem)| problem)
+    }
+
+    /// The named paths no refused candidate was, was inside or held, listed as themselves.
     pub(crate) fn untouched(&self, touched: &HashSet<usize>) -> Vec<Protected> {
         (0..self.listing.len())
             .filter(|i| !touched.contains(i))
@@ -222,6 +255,9 @@ impl Key {
         if !path.is_absolute() {
             return key;
         }
+        // `..` is never taken lexically: `a/link/..` is the folder holding the link's target.
+        let normalized = without_dots(path);
+        let path = normalized.as_path();
         let mut base: Option<&Path> = None;
         let mut rest = Vec::new();
         for a in path.ancestors() {
@@ -279,6 +315,31 @@ impl Key {
         key.rest = rest;
         key
     }
+}
+
+/// `path` with `.` and `..` taken out: each `..` goes up from the part before it with its links
+/// resolved, where that part exists, and by name where it doesn't.
+pub(crate) fn without_dots(path: &Path) -> PathBuf {
+    if !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return path.to_path_buf();
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(real) = paths::resolve(&out) {
+                    out = real;
+                }
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// True when `a` is `x` or a folder holding it.
@@ -551,26 +612,31 @@ enum Form {
 /// the home forms and as written (with its own separators) for the others: a Windows path on Unix
 /// is kept, it just never matches anything. A name containing `<`, `{` or `*` ends the path, as
 /// do `.` and `..`, and trailing `.,:;!?` is sentence punctuation that ends it too; a path with no
-/// name (`~/`, `D:\`, `\\server\share`) names nothing. Text only: works the same on every system
-/// and for any text.
+/// name (`~/`, `D:\`, `\\server\share`) names nothing. A quoted path runs to its closing quote,
+/// a quoted variable (`"$HOME"/x`) is the home form, and Markdown emphasis around a path
+/// (`**~/x**`) is taken off. Text only: works the same on every system and for any text.
 pub fn named_paths(text: &str, home: &Path) -> Vec<PathBuf> {
     let chars: Vec<char> = text.chars().collect();
     let mut result = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let (prev, emphasis) = before_start(&chars, i);
         if prev.is_some_and(|p| p.is_alphanumeric() || BLOCKERS.contains(&p)) {
             i += 1;
             continue;
         }
-        let Some((form, body)) = path_start(&chars, i, prev) else {
+        let Some((form, body, quote_closed)) = path_start(&chars, i, prev) else {
             i += 1;
             continue;
         };
-        let end = prev
-            .filter(|p| QUOTES.contains(p))
+        let quoted = prev.filter(|p| QUOTES.contains(p) && !quote_closed);
+        let end = quoted
             .and_then(|quote| closing_quote(&chars, body, quote))
             .unwrap_or_else(|| unquoted_end(&chars, body));
+        let end = match emphasis {
+            Some((mark, run)) => without_emphasis(&chars, body, end, mark, run),
+            None => end,
+        };
         if let Some(path) = build(form, &chars[body..end], home) {
             result.push(path);
         }
@@ -579,41 +645,100 @@ pub fn named_paths(text: &str, home: &Path) -> Vec<PathBuf> {
     result
 }
 
-/// The form of a path starting at `i`, and where its names start.
-fn path_start(chars: &[char], i: usize, prev: Option<char>) -> Option<(Form, usize)> {
-    let at = |s: &str| {
-        let mut j = i;
+/// The character that counts as being just before a path starting at `i`, and the Markdown
+/// emphasis (`*` or `_`, and how many) opening right before it. `**~/x**` and `_~/x_` are emphasis
+/// when the marks follow the start of the text, a space, a quote or an opening bracket; the
+/// character before the marks then counts instead of them.
+fn before_start(chars: &[char], i: usize) -> (Option<char>, Option<(char, usize)>) {
+    let Some(&mark) = i.checked_sub(1).map(|p| &chars[p]) else {
+        return (None, None);
+    };
+    if !matches!(mark, '*' | '_') {
+        return (Some(mark), None);
+    }
+    let run = chars[..i].iter().rev().take_while(|c| **c == mark).count();
+    let before = (i - run).checked_sub(1).map(|p| chars[p]);
+    let opens =
+        before.is_none_or(|c| c.is_whitespace() || QUOTES.contains(&c) || matches!(c, '(' | '['));
+    if opens {
+        (before, Some((mark, run)))
+    } else {
+        (Some(mark), None)
+    }
+}
+
+/// `end` moved back over the closing emphasis (up to `run` marks), which may be followed by
+/// sentence punctuation: `**~/x**.` ends before the first `*`.
+fn without_emphasis(chars: &[char], body: usize, end: usize, mark: char, run: usize) -> usize {
+    let mut e = end;
+    while e > body && matches!(chars[e - 1], '.' | ',' | ':' | ';' | '!' | '?') {
+        e -= 1;
+    }
+    let marks = chars[body..e]
+        .iter()
+        .rev()
+        .take_while(|c| **c == mark)
+        .count();
+    if marks == 0 {
+        return end;
+    }
+    e - marks.min(run)
+}
+
+/// The form of a path starting at `i`, where its names start, and whether a quote right before
+/// it was already closed (`"$HOME"/x`: the rest is not quoted).
+fn path_start(chars: &[char], i: usize, prev: Option<char>) -> Option<(Form, usize, bool)> {
+    let at = |s: &str, from: usize| {
+        let mut j = from;
         s.chars().all(|c| {
             let ok = chars.get(j) == Some(&c);
             j += 1;
             ok
         })
     };
-    let posix = |len: usize| Some((Form::Home { windows: false }, i + len));
-    match chars[i] {
-        '~' if at("~/") => posix(2),
-        '<' if at("<home>/") => posix(7),
-        '$' if at("$HOME/") => posix(6),
-        '$' if at("${HOME}/") => posix(8),
-        '%' => {
-            let name = "%USERPROFILE%";
-            let len = name.chars().count();
-            let matches = chars.len() > i + len
-                && chars[i..i + len]
-                    .iter()
-                    .zip(name.chars())
-                    .all(|(c, n)| c.eq_ignore_ascii_case(&n))
-                && matches!(chars[i + len], '\\' | '/');
-            matches.then_some((Form::Home { windows: true }, i + len + 1))
+    let quote = prev.filter(|p| QUOTES.contains(p));
+    // An environment variable naming the home folder: `$HOME`, `${HOME}`, `%USERPROFILE%` (any
+    // ASCII case), maybe closing the quote before it, then a separator.
+    let variable = |name: &str, ignore_case: bool, separators: &[char]| {
+        let len = name.chars().count();
+        let same = chars.len() >= i + len
+            && chars[i..i + len].iter().zip(name.chars()).all(|(c, n)| {
+                if ignore_case {
+                    c.eq_ignore_ascii_case(&n)
+                } else {
+                    *c == n
+                }
+            });
+        if !same {
+            return None;
         }
+        let mut j = i + len;
+        let closed = quote.is_some_and(|q| chars.get(j) == Some(&q));
+        if closed {
+            j += 1;
+        }
+        chars
+            .get(j)
+            .filter(|c| separators.contains(c))
+            .map(|_| (j + 1, closed))
+    };
+    let home =
+        |windows: bool, (body, closed): (usize, bool)| (Form::Home { windows }, body, closed);
+    match chars[i] {
+        '~' if at("~/", i) => Some((Form::Home { windows: false }, i + 2, false)),
+        '<' if at("<home>/", i) => Some((Form::Home { windows: false }, i + 7, false)),
+        '$' => variable("${HOME}", false, &['/'])
+            .or_else(|| variable("$HOME", false, &['/']))
+            .map(|found| home(false, found)),
+        '%' => variable("%USERPROFILE%", true, &['\\', '/']).map(|found| home(true, found)),
         // Not after `:`, so `https://host/x` is not one.
-        '/' if prev != Some(':') => Some((Form::Posix, i + 1)),
-        '\\' if prev != Some('\\') && at("\\\\") => Some((Form::Unc, i + 2)),
+        '/' if prev != Some(':') => Some((Form::Posix, i + 1, false)),
+        '\\' if prev != Some('\\') && at("\\\\", i) => Some((Form::Unc, i + 2, false)),
         c if c.is_ascii_alphabetic()
             && chars.get(i + 1) == Some(&':')
             && matches!(chars.get(i + 2), Some('\\' | '/')) =>
         {
-            Some((Form::Drive(c), i + 3))
+            Some((Form::Drive(c), i + 3, false))
         }
         _ => None,
     }
@@ -681,25 +806,27 @@ pub(crate) struct Verdict {
     pub refused: bool,
     /// The files naming data it is, is inside or holds (directly or through a link inside it).
     pub named_in: Vec<PathBuf>,
-    /// Indexes of the named paths it is, is inside or holds.
+    /// The named paths it is, is inside or holds (directly or through a link inside it).
+    pub named: Vec<PathBuf>,
+    /// Indexes of those named paths.
     pub touched: Vec<usize>,
 }
 
-/// The problem codes that refuse a candidate.
-const REFUSING: [&str; 5] = [
+/// The problem codes that refuse a candidate. `cannot_check` is not one: an item whose check
+/// couldn't finish stays listed and needs a person (Ruling R19b).
+const REFUSING: [&str; 4] = [
     codes::PROTECTED_DATA,
     codes::NESTED_REPOSITORY,
     codes::SUBMODULE,
     codes::SERVES_WORKTREES,
-    codes::CANNOT_CHECK,
 ];
 
 /// Checks a classified candidate against design rule 6 and adds a problem for each reason it is
 /// refused: data a project's files name (`protected_data`), a repository below its top, in build
 /// output too (`nested_repository`), a `.gitmodules` or gitlink in a worktree or clone
-/// (`submodule`), a clone whose git folder serves worktrees outside it (`serves_worktrees`), or
-/// a check that could not finish (`cannot_check`). `gate` says whether git may be asked; when it
-/// may not, the item already carries that problem and the gitlink check is not run.
+/// (`submodule`), a clone whose git folder serves worktrees outside it (`serves_worktrees`). Each
+/// check that can't finish adds `cannot_check`, which doesn't refuse. `gate` says whether git may
+/// be asked; when it may not, the gitlink check is not run and that is a `cannot_check`.
 pub(crate) fn check_candidate(
     guard: &ProjectDataGuard,
     git: &Git,
@@ -707,6 +834,19 @@ pub(crate) fn check_candidate(
     item: &mut Leftover,
 ) -> Verdict {
     let mut verdict = Verdict::default();
+    if let Some(project) = item.project.as_deref()
+        && let Some(problem) = guard.unread_problem(project)
+    {
+        item.problems.push(Problem::new(
+            codes::CANNOT_CHECK,
+            format!(
+                "files of its main checkout {} that may name protected data couldn't be read \
+                 ({}); ask the user",
+                paths::display(project),
+                problem.text
+            ),
+        ));
+    }
     let matched = guard.matched(&item.path, item.project.as_deref());
     verdict.touched.extend(matched.touched);
     if !matched.named_in.is_empty() {
@@ -729,6 +869,13 @@ pub(crate) fn check_candidate(
     }
     verdict.named_in.sort_by(|a, b| bytes(a).cmp(bytes(b)));
     verdict.named_in.dedup();
+    verdict.touched.sort_unstable();
+    verdict.touched.dedup();
+    verdict.named = verdict
+        .touched
+        .iter()
+        .map(|i| guard.named_path(*i).to_path_buf())
+        .collect();
     verdict.refused = item
         .problems
         .iter()
@@ -744,37 +891,62 @@ fn shown(files: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// One walk through everything in the item, build output included: a `.git` below its top is a
-/// nested repository; a link that leads to named data protects the item; a depth limit that stops
-/// the walk means it can't be checked. A worktree's, clone's or orphan's own top-level `.git` is
-/// its own.
+fn cannot_check(item: &mut Leftover, text: String) {
+    item.problems.push(Problem::new(
+        codes::CANNOT_CHECK,
+        format!("{text}; ask the user"),
+    ));
+}
+
+/// One walk through everything in the item, build output included: a `.git`, or a bare
+/// repository's folder (`HEAD`, `objects/`, `refs/`), below its top is a nested repository; a link
+/// that leads to named data protects the item. A worktree's, clone's or orphan's own top-level
+/// `.git` is its own. Whatever stopped the walk somewhere is a `cannot_check`.
 fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Verdict) {
     let own_git = matches!(
         item.kind,
         Kind::Worktree | Kind::TaskClone | Kind::OrphanWorktree
     );
-    let search = paths::search_tree(&item.path, NESTED_SEARCH_DEPTH, &|name, depth| {
-        if name.as_encoded_bytes().eq_ignore_ascii_case(b".git") {
+    let visit = |name: &OsStr, depth: usize| {
+        let name = name.as_encoded_bytes();
+        if name.eq_ignore_ascii_case(b".git") {
             if depth == 1 && own_git {
                 Visit::Skip
             } else {
                 Visit::Found
             }
+        } else if name.eq_ignore_ascii_case(b"HEAD") {
+            Visit::Found
         } else {
             Visit::Walk
         }
-    });
-    if let Some(first) = search.found.first()
+    };
+    let search = paths::search_tree(
+        &item.path,
+        NESTED_SEARCH_DEPTH,
+        NESTED_SEARCH_ENTRIES,
+        &visit,
+    );
+    let repositories: Vec<&Path> = search
+        .found
+        .iter()
+        .filter_map(|found| {
+            let name = found.file_name()?.as_encoded_bytes();
+            let holder = found.parent()?;
+            // A `.git`, or a `HEAD` in a bare repository's folder.
+            (name.eq_ignore_ascii_case(b".git") || is_bare_repository(holder)).then_some(holder)
+        })
+        .collect();
+    if let Some(first) = repositories.first()
         && !item.has_problem(codes::NESTED_REPOSITORY)
     {
-        let holder = first.parent().unwrap_or(first);
         item.problems.push(Problem::new(
             codes::NESTED_REPOSITORY,
             format!(
                 "a git repository is inside it ({}{}); its commits, stashes and ignored files \
                  are unknown; ask the user",
-                paths::display(holder),
-                more(search.found.len())
+                paths::display(first),
+                more(repositories.len())
             ),
         ));
         if matches!(
@@ -786,16 +958,35 @@ fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Ve
             item.ignored_other = None;
         }
     }
-    if let Some(first) = search.too_deep.first() {
-        item.problems.push(Problem::new(
-            codes::CANNOT_CHECK,
+    let stops = [
+        (
+            &search.too_deep,
+            format!("it is {NESTED_SEARCH_DEPTH} levels down"),
+        ),
+        (&search.unreadable, "it couldn't be read".to_string()),
+        (&search.other_volumes, "it is on another volume".to_string()),
+    ];
+    for (paths_met, why) in stops {
+        if let Some(first) = paths_met.first() {
+            cannot_check(
+                item,
+                format!(
+                    "the search for repositories and protected data inside it didn't look in {} \
+                     ({why}){}",
+                    paths::display(first),
+                    more(paths_met.len())
+                ),
+            );
+        }
+    }
+    if search.too_many {
+        cannot_check(
+            item,
             format!(
-                "the search for repositories inside it stopped {NESTED_SEARCH_DEPTH} levels down \
-                 ({}{}); it can't be checked; ask the user",
-                paths::display(first),
-                more(search.too_deep.len())
+                "the search for repositories and protected data inside it stopped after \
+                 {NESTED_SEARCH_ENTRIES} entries"
             ),
-        ));
+        );
     }
     if let Some(first) = search.unreadable.first()
         && !item.has_problem(codes::UNREADABLE_ENTRIES)
@@ -814,9 +1005,22 @@ fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Ve
         return;
     }
     let mut via: Vec<&PathBuf> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
     for link in &search.links {
-        let Ok(target) = paths::resolve(link) else {
-            continue;
+        let target = match paths::resolve(link) {
+            Ok(target) => target,
+            // A link to nothing: where it points may still be named (data not there yet).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::read_link(link) {
+                Ok(to) => without_dots(&link.parent().unwrap_or(link).join(to)),
+                Err(e) => {
+                    unresolved.push(format!("{} ({e})", paths::display(link)));
+                    continue;
+                }
+            },
+            Err(e) => {
+                unresolved.push(format!("{} ({e})", paths::display(link)));
+                continue;
+            }
         };
         let matched = guard.matched(&target, None);
         verdict.touched.extend(matched.touched);
@@ -835,6 +1039,23 @@ fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Ve
             ),
         ));
     }
+    if let Some(first) = unresolved.first() {
+        cannot_check(
+            item,
+            format!(
+                "where a link inside it leads couldn't be told: {first}{}",
+                more(unresolved.len())
+            ),
+        );
+    }
+}
+
+/// git's own test for a repository folder: `HEAD`, `objects/` and `refs/` (not through links).
+fn is_bare_repository(dir: &Path) -> bool {
+    let is_dir = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir());
+    fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file())
+        && is_dir("objects")
+        && is_dir("refs")
 }
 
 fn more(count: usize) -> String {
@@ -857,24 +1078,34 @@ fn submodules(git: &Git, gate: Result<(), Problem>, item: &mut Leftover) {
             ),
         )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => item.problems.push(Problem::new(
-            codes::CANNOT_CHECK,
+        Err(e) => cannot_check(
+            item,
             format!(
-                "whether {} is there could not be told ({e}); ask the user",
+                "whether {} is there could not be told ({e})",
                 paths::display(&modules)
             ),
-        )),
+        ),
     }
-    if gate.is_err() {
+    if let Err(problem) = gate {
+        cannot_check(
+            item,
+            format!(
+                "its gitlinks (submodules) were not listed: git can't be asked ({})",
+                problem.text
+            ),
+        );
         return;
     }
     let out = run(git, &item.path, &["ls-files", "--stage", "-z"]);
     if !out.ok() {
         let failed = git_failed("ls-files --stage", &out);
-        item.problems.push(Problem::new(
-            codes::CANNOT_CHECK,
-            format!("its gitlinks could not be listed: {}", failed.text),
-        ));
+        cannot_check(
+            item,
+            format!(
+                "its gitlinks (submodules) could not be listed: {}",
+                failed.text
+            ),
+        );
         return;
     }
     let links: Vec<&[u8]> = nul_fields(&out.out)
@@ -897,59 +1128,70 @@ fn submodules(git: &Git, gate: Result<(), Problem>, item: &mut Leftover) {
     }
 }
 
-/// A clone's `.git/worktrees/<id>` records whose worktree is outside the clone (or can't be told):
-/// moving the clone would cut those worktrees off from their repository.
+/// A clone's `.git/worktrees/<id>` records whose worktree is outside the clone: moving the clone
+/// would cut those worktrees off from their repository. A record that can't be read is a
+/// `cannot_check`.
 fn served_worktrees(item: &mut Leftover) {
     let admin = item.path.join(".git").join("worktrees");
     let entries = match fs::read_dir(&admin) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => {
-            item.problems.push(Problem::new(
-                codes::CANNOT_CHECK,
+            cannot_check(
+                item,
                 format!(
                     "{} could not be read ({e}); whether it serves worktrees elsewhere is unknown",
                     paths::display(&admin)
                 ),
-            ));
+            );
             return;
         }
     };
     let mut served: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else {
-            served.push(format!(
-                "{} (could not be read to the end)",
-                paths::display(&admin)
-            ));
-            break;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                unknown.push(format!("{} ({e})", paths::display(&admin)));
+                break;
+            }
         };
         let record = entry.path();
         match entry.file_type() {
             // git skips anything in `worktrees/` that is not a folder.
             Ok(t) if !t.is_dir() && !t.is_symlink() => continue,
             Ok(t) if t.is_dir() => {}
-            _ => {
-                served.push(paths::display(&record));
+            Ok(_) => {
+                unknown.push(format!("{} (a link)", paths::display(&record)));
+                continue;
+            }
+            Err(e) => {
+                unknown.push(format!("{} ({e})", paths::display(&record)));
                 continue;
             }
         }
-        let gitdir = read_small_file(&record.join("gitdir"), 64 * 1024)
-            .ok()
-            .and_then(|data| {
+        let gitdir = match read_small_file(&record.join("gitdir"), 64 * 1024) {
+            Ok(data) => {
                 let line = data.split(|b| *b == b'\n').next().unwrap_or(&[]);
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                // Relative to the record, as git writes it with `worktree.useRelativePaths`.
+                // Relative to the record with `worktree.useRelativePaths` (git 2.48 and later).
                 (!line.is_empty()).then(|| record.join(path_from_git(line)))
-            });
-        let worktree = gitdir.as_deref().and_then(Path::parent);
-        match worktree {
-            Some(folder) if holds(&item.path, folder) => {}
-            Some(folder) => served.push(paths::display(folder)),
-            None => served.push(format!(
+            }
+            Err(_) => None,
+        };
+        let Some(folder) = gitdir.as_deref().and_then(Path::parent) else {
+            unknown.push(format!(
                 "{} (its gitdir can't be read)",
                 paths::display(&record)
-            )),
+            ));
+            continue;
+        };
+        // `..` is taken with links resolved, never by name: a relative gitdir starts inside the
+        // clone, and its lexical ancestors would say the worktree is in it.
+        let folder = paths::resolve(folder).unwrap_or_else(|_| without_dots(folder));
+        if !holds(&item.path, &folder) {
+            served.push(paths::display(&folder));
         }
     }
     if let Some(first) = served.first() {
@@ -961,5 +1203,14 @@ fn served_worktrees(item: &mut Leftover) {
                 more(served.len())
             ),
         ));
+    }
+    if let Some(first) = unknown.first() {
+        cannot_check(
+            item,
+            format!(
+                "whether it serves worktrees elsewhere couldn't be told: {first}{}",
+                more(unknown.len())
+            ),
+        );
     }
 }

@@ -10,9 +10,9 @@ use aftersweep_core::clock::FixedClock;
 use aftersweep_core::detect::Detector;
 use aftersweep_core::git::Git;
 use aftersweep_core::location::LocationEnv;
-use aftersweep_core::model::{Protected, Scan, codes};
-use aftersweep_core::paths;
-use aftersweep_core::protect::{NESTED_SEARCH_DEPTH, ProjectDataGuard};
+use aftersweep_core::model::{Leftover, Protected, Scan, codes};
+use aftersweep_core::paths::{self, Visit};
+use aftersweep_core::protect::{NESTED_SEARCH_DEPTH, NESTED_SEARCH_ENTRIES, ProjectDataGuard};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -88,6 +88,34 @@ fn entry<'a>(scan: &'a Scan, path: &Path) -> &'a Protected {
         .unwrap_or_else(|| panic!("{} not in {:#?}", path.display(), scan.protected))
 }
 
+/// The listed item at `path`.
+fn item<'a>(scan: &'a Scan, path: &Path) -> &'a Leftover {
+    let path = real(path);
+    scan.groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .find(|i| i.path == path)
+        .unwrap_or_else(|| panic!("{} not listed in {scan:#?}", path.display()))
+}
+
+/// Makes `folder` unlistable; false (and nothing changed) where this user can read it anyway.
+#[cfg(unix)]
+fn lock(folder: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(folder).is_ok() {
+        unlock(folder);
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn unlock(folder: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn rel(files: &[PathBuf], project: &Path) -> Vec<PathBuf> {
     let project = real(project);
     files
@@ -147,6 +175,7 @@ fn protected_task_folder_moves_to_protected() {
     assert_eq!(protected(&scan), vec![real(&folder)]);
     let found = entry(&scan, &folder);
     assert_eq!(rel(&found.named_in, &repo), vec![pb("AGENTS.md")]);
+    assert_eq!(found.named, vec![home(&fake).join("tkt99-w20261208-data")]);
     let item = found.refused.as_ref().expect("a refused candidate");
     assert!(item.size.unwrap_or(0) > 0, "{item:#?}");
     assert!(item.has_problem(codes::PROTECTED_DATA), "{item:#?}");
@@ -595,6 +624,7 @@ fn candidate_holding_a_nested_repo_is_refused() {
     for folder in [&task, &holder] {
         let found = entry(&scan, folder);
         assert!(found.named_in.is_empty());
+        assert!(found.named.is_empty());
         let item = found.refused.as_ref().expect("a refused candidate");
         assert!(item.has_problem(codes::NESTED_REPOSITORY), "{item:#?}");
         // Its history is unknown (R18b).
@@ -691,10 +721,11 @@ fn search_depth_limit_makes_item_cannot_check() {
     fs::write(deep.join("f"), "x\n").unwrap();
     let d = detector(&fake, 8);
     let scan = d.scan();
-    assert!(listed(&scan).is_empty(), "{scan:#?}");
-    let item = entry(&scan, &task).refused.as_ref().unwrap();
-    assert!(item.has_problem(codes::CANNOT_CHECK), "{item:#?}");
-    assert!(d.classify(&task).is_none());
+    // R19b: it needs a person, and stays listed in its group.
+    assert!(scan.protected.is_empty(), "{scan:#?}");
+    assert!(item(&scan, &task).has_problem(codes::CANNOT_CHECK));
+    assert!(d.classify(&task).unwrap().has_problem(codes::CANNOT_CHECK));
+    assert!(!d.is_protected(&task));
 }
 
 #[cfg(unix)]
@@ -712,7 +743,225 @@ fn link_to_protected_data_inside_a_candidate_is_refused() {
     assert!(!listed(&scan).contains(&real(&task)));
     let found = entry(&scan, &task);
     assert_eq!(rel(&found.named_in, &repo), vec![pb("AGENTS.md")]);
+    assert_eq!(found.named, vec![home(&fake).join("eval-data/takes")]);
     let item = found.refused.as_ref().unwrap();
     assert!(item.has_problem(codes::PROTECTED_DATA), "{item:#?}");
     assert!(d.classify(&task).is_none());
+    // Shown with the candidate, not again on its own.
+    assert_eq!(protected(&scan), vec![real(&task)]);
+}
+
+// MARK: Fix round 1
+
+/// git's version as (major, minor).
+fn git_version(fake: &FakeHome) -> (u32, u32) {
+    let text = fake.git_stdout(&fake.home(), &["--version"]);
+    let number = text.split_whitespace().nth(2).unwrap_or("0.0");
+    let mut parts = number.split('.').map(|n| n.parse().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+#[test]
+fn clone_serving_worktrees_through_relative_paths_is_refused() {
+    let fake = FakeHome::new();
+    if git_version(&fake) < (2, 48) {
+        eprintln!("skipped: git before 2.48 has no --relative-paths");
+        return;
+    }
+    let clone = fake.repo("tkt263-w20261208-d25-checkout");
+    fake.git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--relative-paths",
+            "-b",
+            "feature",
+            "../feature-wt",
+        ],
+    );
+    let gitdir = fs::read_to_string(clone.join(".git/worktrees/feature-wt/gitdir")).unwrap();
+    assert!(gitdir.starts_with(".."), "gitdir is not relative: {gitdir}");
+    let d = detector(&fake, 8);
+    let scan = d.scan();
+    assert!(!listed(&scan).contains(&real(&clone)), "{scan:#?}");
+    let item = entry(&scan, &clone).refused.as_ref().unwrap();
+    assert!(item.has_problem(codes::SERVES_WORKTREES), "{item:#?}");
+    assert!(d.classify(&clone).is_none());
+}
+
+#[test]
+fn clone_whose_relative_worktree_is_inside_serves_nothing_elsewhere() {
+    let fake = FakeHome::new();
+    if git_version(&fake) < (2, 48) {
+        eprintln!("skipped: git before 2.48 has no --relative-paths");
+        return;
+    }
+    let clone = fake.repo("tkt264-w20261208-d25-checkout");
+    fake.git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--relative-paths",
+            "-b",
+            "inner",
+            "inner-wt",
+        ],
+    );
+    let scan = detector(&fake, 8).scan();
+    // The worktree inside is a repository inside it, but serves nothing elsewhere.
+    let found = entry(&scan, &clone).refused.as_ref().unwrap();
+    assert!(found.has_problem(codes::NESTED_REPOSITORY), "{found:#?}");
+    assert!(!found.has_problem(codes::SERVES_WORKTREES), "{found:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_entry_inside_a_candidate_is_cannot_check() {
+    let fake = FakeHome::new();
+    let task = dir(&fake.home().join("tkt155-w20261208-d25"));
+    fs::write(task.join("notes.txt"), "notes\n").unwrap();
+    let locked = dir(&task.join("locked"));
+    dir(&locked.join("inner/.git"));
+    if !lock(&locked) {
+        eprintln!("skipped: this user can read the locked folder anyway");
+        return;
+    }
+    let d = detector(&fake, 8);
+    let scan = d.scan();
+    let classified = d.classify(&task);
+    unlock(&locked);
+    // R19b: the repository inside is unknown, not found; it stays listed for a person.
+    assert!(scan.protected.is_empty(), "{scan:#?}");
+    let found = item(&scan, &task);
+    assert!(found.has_problem(codes::CANNOT_CHECK), "{found:#?}");
+    assert!(!found.has_problem(codes::NESTED_REPOSITORY));
+    assert!(classified.unwrap().has_problem(codes::CANNOT_CHECK));
+}
+
+#[test]
+fn search_stops_after_its_entry_limit() {
+    let fake = FakeHome::new();
+    let folder = dir(&fake.home().join("many"));
+    for n in 0..10 {
+        fs::write(folder.join(format!("f{n}")), "x\n").unwrap();
+    }
+    let walk = |_: &std::ffi::OsStr, _: usize| Visit::Walk;
+    assert!(paths::search_tree(&folder, 64, 5, &walk).too_many);
+    assert!(!paths::search_tree(&folder, 64, 10, &walk).too_many);
+    // Far above Swift's largest walk limit (5,000 Markdown files).
+    const { assert!(NESTED_SEARCH_ENTRIES >= 5_000) };
+}
+
+#[test]
+fn quoted_home_variables_are_read() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    write(
+        &repo.join("README.md"),
+        "Store: \"$HOME\"/eval-store, cache: '${HOME}'/eval-cache, \
+         Windows: \"%USERPROFILE%\"\\eval-win and `$HOME`/eval-tick.\n",
+    );
+    let g = ProjectDataGuard::read(&fake.home(), &[repo.clone()]);
+    let h = home(&fake);
+    for name in ["eval-store", "eval-cache", "eval-win", "eval-tick"] {
+        assert_eq!(
+            named(&g, &h.join(name), &repo),
+            Some(vec![pb("README.md")]),
+            "{name}: {:#?}",
+            g.protected_paths()
+        );
+    }
+    assert_eq!(g.protected_paths().len(), 4, "{:#?}", g.protected_paths());
+}
+
+#[test]
+fn markdown_emphasis_around_a_path_is_read() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    write(
+        &repo.join("README.md"),
+        "Keep **~/eval-data** and _~/consent_ and *~/takes*. Also __~/raw__, \
+         and (**~/notes**). Not a path: snake_~/x_y.\n",
+    );
+    let g = ProjectDataGuard::read(&fake.home(), &[repo.clone()]);
+    let h = home(&fake);
+    for name in ["eval-data", "consent", "takes", "raw", "notes"] {
+        assert_eq!(
+            named(&g, &h.join(name), &repo),
+            Some(vec![pb("README.md")]),
+            "{name}: {:#?}",
+            g.protected_paths()
+        );
+    }
+    assert_eq!(g.protected_paths().len(), 5, "{:#?}", g.protected_paths());
+}
+
+#[test]
+fn bare_repository_inside_a_candidate_is_refused() {
+    let fake = FakeHome::new();
+    let task = dir(&fake.home().join("tkt155-w20261208-d25"));
+    fs::write(task.join("notes.txt"), "notes\n").unwrap();
+    fake.git(&task, &["init", "--bare", "--quiet", "store.git"]);
+    let d = detector(&fake, 8);
+    let scan = d.scan();
+    assert!(!listed(&scan).contains(&real(&task)), "{scan:#?}");
+    let found = entry(&scan, &task).refused.as_ref().unwrap();
+    assert!(found.has_problem(codes::NESTED_REPOSITORY), "{found:#?}");
+    assert!(d.classify(&task).is_none());
+}
+
+#[test]
+fn named_path_held_only_by_a_listed_candidate_is_still_shown() {
+    let fake = FakeHome::new();
+    let (repo, wt) = project_with_worktree(&fake, |r| {
+        format!("The repo lives at {}.\n", real(r).display())
+    });
+    let scan = detector(&fake, 8).scan();
+    // R22 lets the worktree be listed; the named project root is still shown.
+    assert!(listed(&scan).contains(&real(&wt)), "{scan:#?}");
+    let shown = entry(&scan, &repo);
+    assert!(shown.refused.is_none());
+    assert_eq!(shown.named, vec![real(&repo)]);
+    assert_eq!(rel(&shown.named_in, &repo), vec![pb("docs/plan.md")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_project_docs_make_its_items_cannot_check() {
+    let fake = FakeHome::new();
+    let (repo, wt) = project_with_worktree(&fake, |_| "Nothing named.\n".to_string());
+    let docs = repo.join("docs");
+    if !lock(&docs) {
+        eprintln!("skipped: this user can read the locked folder anyway");
+        return;
+    }
+    let scan = detector(&fake, 8).scan();
+    unlock(&docs);
+    assert!(
+        scan.problems.iter().any(|p| p.code == codes::CANNOT_CHECK),
+        "{scan:#?}"
+    );
+    let found = item(&scan, &wt);
+    assert!(found.has_problem(codes::CANNOT_CHECK), "{found:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn named_path_spelled_through_a_link_into_the_candidate_is_held() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let task = dir(&fake.home().join("tkt155-w20261208-d25"));
+    dir(&task.join("data"));
+    std::os::unix::fs::symlink(&task, fake.home().join("via")).unwrap();
+    for text in ["Data: ~/via/data\n", "Later: ~/via/missing/takes\n"] {
+        write(&repo.join("AGENTS.md"), text);
+        let g = ProjectDataGuard::read(&fake.home(), &[repo.clone()]);
+        assert!(g.is_protected(&task), "{text}: {:#?}", g.protected_paths());
+        assert!(g.is_protected(&real(&task)), "{text}");
+        assert!(!g.is_protected(&fake.home().join("elsewhere")), "{text}");
+    }
 }

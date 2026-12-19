@@ -324,16 +324,22 @@ pub struct TreeSearch {
     pub unreadable: Vec<PathBuf>,
     /// Folders not entered because they are `max_depth` levels below the top.
     pub too_deep: Vec<PathBuf>,
+    /// Folders not entered because they are on another volume (a mount point inside the tree).
+    pub other_volumes: Vec<PathBuf>,
+    /// The search stopped after looking at `max_entries` entries: the rest was not looked at.
+    pub too_many: bool,
 }
 
 /// Looks at the name of every entry under the folder `path`, by the rules of [`dir_size`]: links
 /// and reparse points are never followed (they are listed in `links`), and folders on another
-/// volume are not entered. Folders `max_depth` levels down are not entered either (`too_deep`).
-/// `visit` decides, by name and depth, what is reported and what is not entered. When `path` is
-/// not a folder that can be listed, it is in `unreadable`.
+/// volume are not entered (`other_volumes`). Folders `max_depth` levels down are not entered
+/// either (`too_deep`), and the search stops after `max_entries` entries (`too_many`). `visit`
+/// decides, by name and depth, what is reported and what is not entered. When `path` is not a
+/// folder that can be listed, it is in `unreadable`.
 pub fn search_tree(
     path: &Path,
     max_depth: usize,
+    max_entries: usize,
     visit: &dyn Fn(&std::ffi::OsStr, usize) -> Visit,
 ) -> TreeSearch {
     let mut result = TreeSearch::default();
@@ -347,12 +353,18 @@ pub fn search_tree(
         return result;
     };
     let mut pending = vec![(path.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = pending.pop() {
+    let mut seen = 0usize;
+    'search: while let Some((dir, depth)) = pending.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             result.unreadable.push(dir);
             continue;
         };
         for entry in entries {
+            if seen >= max_entries {
+                result.too_many = true;
+                break 'search;
+            }
+            seen += 1;
             let Ok(entry) = entry else {
                 // The listing broke off: what is left of this folder is not known.
                 result.unreadable.push(dir.clone());
@@ -378,7 +390,7 @@ pub fn search_tree(
                 match sys::volume(&child, &meta) {
                     Ok(v) if v == volume && depth + 1 >= max_depth => result.too_deep.push(child),
                     Ok(v) if v == volume => pending.push((child, depth + 1)),
-                    Ok(_) => {}
+                    Ok(_) => result.other_volumes.push(child),
                     Err(_) => result.unreadable.push(child),
                 }
             }
@@ -387,6 +399,8 @@ pub fn search_tree(
     result.found.sort();
     result.links.sort();
     result.too_deep.sort();
+    result.other_volumes.sort();
+    result.unreadable.sort();
     result
 }
 

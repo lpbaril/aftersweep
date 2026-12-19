@@ -67,7 +67,7 @@ impl Detector {
 
     /// Every leftover under the scan roots, one group per main checkout plus one (`project:
     /// None`) for the rest. Refused candidates are in `protected` (largest first), followed by the
-    /// paths projects' files name that no candidate is, is inside or holds. What the scan itself
+    /// paths projects' files name that no refused candidate is, is inside or holds. What the scan itself
     /// couldn't do is in `problems`.
     pub fn scan(&self) -> Scan {
         let ctx = self.context();
@@ -281,11 +281,13 @@ impl Detector {
     fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Found> {
         let mut item = self.classify_raw(ctx, path)?;
         let verdict = protect::check_candidate(&ctx.guard, &self.git, ctx.finder.gate(), &mut item);
-        ctx.touched.borrow_mut().extend(verdict.touched);
         Some(if verdict.refused {
+            // Named paths a refused candidate shows are not shown again on their own.
+            ctx.touched.borrow_mut().extend(verdict.touched);
             Found::Refused(Protected {
                 path: item.path.clone(),
                 named_in: verdict.named_in,
+                named: verdict.named,
                 refused: Some(item),
             })
         } else {
@@ -382,7 +384,8 @@ pub(crate) struct Context {
     newest: RefCell<HashMap<PathBuf, Result<SystemTime, Problem>>>,
     /// The paths the main checkouts' own files name (design rule 6).
     guard: ProjectDataGuard,
-    /// Which of the guard's paths a candidate was, was inside or held.
+    /// Which of the guard's paths a refused candidate was, was inside or held (through files R22
+    /// leaves).
     touched: RefCell<HashSet<usize>>,
     problems: Problems,
 }
