@@ -73,11 +73,18 @@ To find everything, Aftersweep needs Full Disk Access: open **System Settings â†
 Disk Access** and turn it on for Aftersweep. Without it, Aftersweep still cleans what it can see but misses
 some leftovers. After installing a new version you may need to turn it on again.
 
+## Command-line tool
+
+`aftersweep`, a single-file command-line tool for Windows, Linux and macOS, finds the same agent
+leftovers from a terminal, with a JSON output for scripts and agents. Its first release only
+reports. See [cli/README.md](cli/README.md).
+
 ## Project layout
 
 - `Sources/AftersweepCore`: scanners, safety rules, the removal helper and the cleanup history (no UI).
 - `Sources/Aftersweep`: the SwiftUI app.
 - `Tests/AftersweepCoreTests`: tests that run on a fake Mac in a temporary folder.
+- `cli`: the command-line tool (Rust).
 - `Resources/AppIcon.png`: the app icon.
 - `docs`: design notes and implementation plans.
 

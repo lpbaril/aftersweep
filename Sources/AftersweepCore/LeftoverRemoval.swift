@@ -355,19 +355,29 @@ public struct LeftoverRemoval {
 
     private struct Saved {
         let folder: URL
-        let patch: Bool
+        let staged: Bool
+        let unstaged: Bool
         let untracked: Int
         var stashes = 0
-        /// The history's ", then apply …" clause (empty when only a bundle was written).
+        /// The history's ", then apply …" clause, run inside the restored folder (empty when only a bundle was
+        /// written). The staged patch goes first, into the index too; the unstaged one applies on top of it.
         var applyText: String {
-            guard patch else { return "" }
-            return ", then apply \(folder.path)/changes.patch"
-                + (untracked > 0 ? " and copy back \(folder.path)/untracked/" : "")
+            var steps: [String] = []
+            if staged { steps.append("git apply --index \(shellQuote(folder.appendingPathComponent("staged.patch").path))") }
+            if unstaged { steps.append("git apply \(shellQuote(folder.appendingPathComponent("unstaged.patch").path))") }
+            var text = ""
+            if !steps.isEmpty {
+                text = ", then apply the saved changes inside it" + (steps.count > 1 ? ", in this order: " : ": ")
+                    + steps.joined(separator: ", then ")
+            }
+            if untracked > 0 { text += (text.isEmpty ? ", then" : ", and") + " copy back \(folder.path)/untracked/" }
+            return text
         }
     }
 
-    /// Writes `saved/<stamp>-<name>/` under the history folder: `repo.bundle` (`bundle`), and (`changes`) the tracked
-    /// changes as `changes.patch` plus copies of the new non-ignored files under `untracked/`.
+    /// Writes `saved/<stamp>-<name>/` under the history folder: `repo.bundle` (`bundle`), and (`changes`) the staged
+    /// changes as `staged.patch`, the unstaged ones as `unstaged.patch` (each only when not empty) and copies of the
+    /// new non-ignored files under `untracked/`.
     private func saveWork(of dir: URL, name: String, bundle: Bool, changes: Bool, now: Date) throws -> Saved {
         let fm = FileManager.default
         let stamp: String = {
@@ -406,18 +416,34 @@ public struct LeftoverRemoval {
             let b = git.run(["--git-dir=\(work.path)", "bundle", "create", file.path, "--all"], in: work)
             guard b.status == 0, fm.fileExists(atPath: file.path) else { throw Refusal("git bundle: \(Self.firstLine(b.err))") }
         }
-        var copied = 0
+        var copied = 0, staged = false, unstaged = false
         if changes {
-            let patch = folder.appendingPathComponent("changes.patch")
-            // Written by git itself (no text decoding); no textconv, external diff, colour or custom prefixes.
-            // Plumbing `diff-index`, not `diff HEAD`: porcelain diff rewrites the index to refresh stale stat data
-            // (even with --no-optional-locks), which would make a task clone look changed just now.
-            let d = git.run(["diff-index", "-p", "HEAD", "--binary", "--no-textconv", "--no-ext-diff", "--no-color", "--no-renames",
-                             "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--output=\(patch.path)"], in: dir)
-            guard d.status == 0, fm.fileExists(atPath: patch.path) else { throw Refusal("git diff-index: \(Self.firstLine(d.err))") }
+            // Two patches, as one HEAD-to-disk patch loses a staged version that differs from both HEAD and the file
+            // on disk: the index against HEAD (applied with `git apply --index`), then the files against the index.
+            // Plumbing `diff-index`/`diff-files`, not `diff`: porcelain diff rewrites the index to refresh stale stat
+            // data (even with --no-optional-locks), which would make a task clone look changed just now.
+            staged = try writePatch(["diff-index", "--cached", "-p", "--binary", "HEAD"],
+                                    to: folder.appendingPathComponent("staged.patch"), from: dir)
+            unstaged = try writePatch(["diff-files", "-p", "--binary"],
+                                      to: folder.appendingPathComponent("unstaged.patch"), from: dir)
             copied = try copyUntracked(from: dir, to: folder.appendingPathComponent("untracked"))
         }
-        return Saved(folder: folder, patch: changes, untracked: copied, stashes: stashes)
+        return Saved(folder: folder, staged: staged, unstaged: unstaged, untracked: copied, stashes: stashes)
+    }
+
+    /// Runs a git diff plumbing command into `file`, written by git itself (no text decoding), with no textconv,
+    /// external diff, colour, renames or custom prefixes. False (and no file) when there is nothing to apply, since
+    /// `git apply` refuses an empty patch.
+    private func writePatch(_ command: [String], to file: URL, from dir: URL) throws -> Bool {
+        let fm = FileManager.default
+        let d = git.run(command + ["--no-textconv", "--no-ext-diff", "--no-color", "--no-renames", "--no-relative",
+                                   "--src-prefix=a/", "--dst-prefix=b/", "--output=\(file.path)"], in: dir)
+        guard d.status == 0, let size = (try? fm.attributesOfItem(atPath: file.path))?[.size] as? NSNumber else {
+            throw Refusal("git \(command[0]): \(Self.firstLine(d.err))")
+        }
+        if size.intValue > 0 { return true }
+        try fm.removeItem(at: file)
+        return false
     }
 
     /// Copies exactly the files `GitRunner.untrackedFiles` names: the same rule that made the leftover dirty.

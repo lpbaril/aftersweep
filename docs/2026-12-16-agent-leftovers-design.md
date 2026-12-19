@@ -132,7 +132,7 @@ text (no parsing of agents' private formats):
 |---|---|---|
 | Codex | `~/.codex/state_*.sqlite`, `~/.codex/thread_history_*.sqlite`, `~/.codex/archived_sessions/*` | the thread/session UUID found near the match; resumable with `codex resume <id>` |
 | Claude Code | `~/.claude/projects/*/*.jsonl` | the file name (session id); resumable with `claude --resume <id>` |
-| bb | `bb thread search <path>` when the bb server is running | thread id; viewable with `bb thread show <id>` |
+| bb | `bb thread search <path>` when the bb server is running | thread id; resumable with `bb thread open <id>` |
 | others | Gemini, Cursor Agent, OpenCode data folders | best effort; "no conversation found" is fine |
 
 Markers count too: `codex/` branch prefix or `.codex-worktrees` → Codex; `.claude/worktrees` →
