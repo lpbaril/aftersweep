@@ -569,16 +569,33 @@ fn single_path_check_carries_unreadable_processes() {
         fake.root().join("no-claude"),
         None,
     ));
-    // The scan reports the process once, for the whole scan.
+    // Design rule 9: a process that can't be read is reported, once, for the whole scan; it
+    // doesn't make every item unknown.
     let scan = d.scan();
     assert!(
         scan.problems
             .iter()
             .any(|p| p.code == codes::PROCESS_UNREADABLE)
     );
-    // A check of one path (as stage 2 does before acting) never calls the item idle.
+    let listed = scan
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .find(|i| paths::same_path(&i.path, &idle).unwrap_or(false))
+        .expect("listed")
+        .clone();
+    assert_eq!(listed.in_use, InUse::No);
+    assert!(!listed.has_problem(codes::PROCESS_UNREADABLE));
+    // A check of one path (as stage 2 does before acting) decides in-use the same way, and
+    // carries the scan-level problem on the item, so it still needs a person.
     let item = classify(&d, &idle);
-    assert!(is_unknown(&item.in_use), "{:?}", item.in_use);
-    assert!(item.has_problem(codes::IN_USE_UNKNOWN));
+    assert_eq!(item.in_use, InUse::No, "{:?}", item.in_use);
+    assert!(!item.has_problem(codes::IN_USE_UNKNOWN));
     assert!(item.has_problem(codes::PROCESS_UNREADABLE));
+    assert!(item.needs_person());
+    let mut without = item.clone();
+    without
+        .problems
+        .retain(|p| p.code != codes::PROCESS_UNREADABLE);
+    assert_eq!(without, listed);
 }

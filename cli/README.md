@@ -4,7 +4,9 @@
 leave behind, on Windows, Linux and macOS. It is one file with nothing else to install.
 
 **This release only reports.** `scan` and `conversation` read; they never move, change or delete
-anything. Removal (always to the Trash or Recycle Bin) comes in a later release.
+anything of yours. The one thing they write is a private temporary folder of their own (an empty
+git config for git's runs), removed when they finish. Removal (always to the Trash or Recycle Bin)
+comes in a later release.
 
 ## What it finds
 
@@ -117,9 +119,11 @@ When a check can't run, the item is marked "unknown", never idle.
   [Git for Windows](https://git-scm.com/download/win). Full checks need **git 2.40 or later**; with
   an older git, git isn't asked at all: items carry the problem `git_too_old` and what git would
   have told stays unknown.
-- `aftersweep` sends nothing anywhere: `scan` and `conversation` make no network connections, and
-  git is never asked to fetch. Git runs with hooks, filters and similar repository settings
-  switched off, so no program a repository controls is started.
+- `aftersweep` itself makes no network connections, and git is never asked to fetch. Git runs with
+  hooks, filters and similar repository settings switched off, so no program a repository
+  controls is started.
+- If bb is installed (`~/.local/bin/bb`), `scan` and `conversation` run `bb thread search` to find
+  which conversation made an item. That is bb's own local program, and it does whatever bb does.
 - It never asks for administrator rights.
 
 ## Making a release (maintainers)

@@ -67,32 +67,36 @@ impl Detector {
         }
     }
 
-    /// The same detector, taking the processes' working folders from `processes` instead of
-    /// [`inuse::process_dirs`]. Asked at most once per scan or classification.
+    /// Tests only: the same detector, taking the processes' working folders from `processes`
+    /// instead of [`inuse::process_dirs`]. Asked at most once per scan or classification.
+    #[doc(hidden)]
     pub fn with_processes(mut self, processes: ProcessSource) -> Detector {
         self.processes = processes;
         self
     }
 
-    /// The same detector, looking for authors in `histories` instead of
+    /// Tests only: the same detector, looking for authors in `histories` instead of
     /// [`HistorySources::live`] of the home folder.
+    #[doc(hidden)]
     pub fn with_histories(mut self, histories: HistorySources) -> Detector {
         self.histories = Some(histories);
         self
     }
 
-    /// The same detector, with the search inside each candidate (for repositories and links to
-    /// protected data) stopping after `entries` entries instead of
+    /// Tests only: the same detector, with the search inside each candidate (for repositories and
+    /// links to protected data) stopping after `entries` entries instead of
     /// [`NESTED_SEARCH_ENTRIES`](protect::NESTED_SEARCH_ENTRIES); an item it stops in gets
     /// `cannot_check`.
+    #[doc(hidden)]
     pub fn with_search_entries(mut self, entries: usize) -> Detector {
         self.limits.entries = entries;
         self
     }
 
-    /// The same detector, following at most `hops` links in a row for a link to nothing inside a
-    /// candidate instead of [`MAX_LINK_HOPS`](protect::MAX_LINK_HOPS); a longer chain gives
-    /// `cannot_check`.
+    /// Tests only: the same detector, following at most `hops` links in a row for a link to
+    /// nothing inside a candidate instead of [`MAX_LINK_HOPS`](protect::MAX_LINK_HOPS); a longer
+    /// chain gives `cannot_check`.
+    #[doc(hidden)]
     pub fn with_link_hops(mut self, hops: usize) -> Detector {
         self.limits.link_hops = hops;
         self
@@ -189,7 +193,8 @@ impl Detector {
             .collect();
         let mut groups: Vec<Group> = Vec::new();
         for (item, nested) in found.into_iter().zip(nested) {
-            // A nested item's bytes are already in the size of the item holding it.
+            // Only for ordering: a nested item's bytes are already in the size of the item
+            // holding it, and an unknown size counts 0.
             let total = if nested { 0 } else { item.size.unwrap_or(0) };
             let same_project = |g: &&mut Group| match (&g.project, &item.project) {
                 (None, None) => true,
@@ -198,12 +203,12 @@ impl Detector {
             };
             match groups.iter_mut().find(same_project) {
                 Some(group) => {
-                    group.total = group.total.saturating_add(total);
+                    group.sort_bytes = group.sort_bytes.saturating_add(total);
                     group.items.push(item);
                 }
                 None => groups.push(Group {
                     project: item.project.clone(),
-                    total,
+                    sort_bytes: total,
                     items: vec![item],
                 }),
             }
@@ -212,8 +217,8 @@ impl Detector {
             group.items.sort_by(|a, b| by_bytes(&a.path, &b.path));
         }
         groups.sort_by(|a, b| {
-            b.total
-                .cmp(&a.total)
+            b.sort_bytes
+                .cmp(&a.sort_bytes)
                 .then_with(|| match (&a.project, &b.project) {
                     (Some(a), Some(b)) => by_bytes(a, b),
                     (Some(_), None) => std::cmp::Ordering::Less,
@@ -228,11 +233,13 @@ impl Detector {
         }
     }
 
-    /// The leftover at `path`, exactly as [`scan`](Detector::scan) would list it (the same checks,
-    /// run again for this one path), or `None` when the scan wouldn't list it: also when design
-    /// rule 6 refuses it. A link or reparse point is never one. Scan-level problems that concern
-    /// the item are on it: `process_unreadable` (and then it is never idle) and
-    /// `history_unreadable`.
+    /// The leftover at `path` as [`scan`](Detector::scan) would list it (the same checks, run
+    /// again for this one path, through the same [`fill_details`](Detector::fill_details)), or
+    /// `None` when the scan wouldn't list it: also when design rule 6 refuses it. A link or reparse
+    /// point is never one. The one difference: the scan-level problems met while checking it
+    /// (`process_unreadable`, `history_unreadable`) are also put on the item, since a single-path
+    /// check has no scan to report them in. Its facts, `in_use` included, are the scan's; the
+    /// extra problems only make [`needs_person`](Leftover::needs_person) true.
     pub fn classify(&self, path: &Path) -> Option<Leftover> {
         if paths::is_link_or_reparse(path).unwrap_or(true) {
             return None;
@@ -244,23 +251,11 @@ impl Detector {
             Found::Refused(_) => return None,
         };
         self.fill_details(&ctx, &mut item);
-        // What the scan would report on its own, as far as it concerns this item: a process whose
-        // folder couldn't be read may be working in it, and an unreadable history may name who
-        // made it.
         let unread_processes: Vec<Problem> = ctx
             .processes
             .get()
             .map(|(_, problems)| problems.clone())
             .unwrap_or_default();
-        if !unread_processes.is_empty() && item.in_use == InUse::No {
-            item.in_use = InUse::Unknown {
-                why: format!(
-                    "the working folders of {} of this user's processes could not be read",
-                    unread_processes.len()
-                ),
-            };
-            item.problems.extend(inuse::unknown_problem(&item.in_use));
-        }
         for problem in unread_processes.into_iter().chain(ctx.authors.problems()) {
             if !item.problems.contains(&problem) {
                 item.problems.push(problem);
@@ -324,15 +319,47 @@ impl Detector {
             }
         }
         let root_ids = roots.iter().flat_map(|r| Identity::of(r).ok()).collect();
-        let never = roots
-            .iter()
-            .flat_map(|r| r.ancestors())
-            .flat_map(|a| Identity::of(a).ok())
-            .collect();
-        let history = roots::HISTORY_FOLDERS
-            .iter()
-            .flat_map(|h| Identity::of(&join_rel(&home, h)).ok())
-            .collect();
+        // Never candidates: the roots and their ancestors, and the agents' history folders, by
+        // identity. One whose identity can't be read is kept out by its path instead (a weaker
+        // guard: another spelling of it gets through), and the scan says so.
+        let fallback = |path: &Path, e: &io::Error, what: &str| {
+            problems.add(Problem::new(
+                codes::UNREADABLE_FOLDER,
+                format!(
+                    "{} could not be read ({e}); as {what} it is never a candidate, but that is \
+                     now checked by its path only",
+                    paths::display(path)
+                ),
+            ));
+        };
+        let mut never = HashSet::new();
+        let mut never_paths = HashSet::new();
+        for path in roots.iter().flat_map(|r| r.ancestors()) {
+            match Identity::of(path) {
+                Ok(id) => {
+                    never.insert(id);
+                }
+                Err(e) => {
+                    if never_paths.insert(path.to_path_buf()) {
+                        fallback(path, &e, "a scan root or a folder holding one");
+                    }
+                }
+            }
+        }
+        let mut history = HashSet::new();
+        let mut history_paths = Vec::new();
+        for folder in roots::HISTORY_FOLDERS.iter().map(|h| join_rel(&home, h)) {
+            match Identity::of(&folder) {
+                Ok(id) => {
+                    history.insert(id);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    fallback(&folder, &e, "an agent history folder");
+                    history_paths.push(folder);
+                }
+            }
+        }
         let repo_paths: Vec<PathBuf> = repos.iter().map(|(_, r)| r.clone()).collect();
         let guard = ProjectDataGuard::read(&home, &repo_paths);
         for problem in guard.problems() {
@@ -349,7 +376,9 @@ impl Detector {
             roots,
             root_ids,
             never,
+            never_paths,
             history,
+            history_paths,
             repos,
             finder,
             newest: RefCell::new(HashMap::new()),
@@ -391,7 +420,10 @@ impl Detector {
     }
 
     /// For an item that stays listed: whether something is working in it (design rule 9) and who
-    /// made it (design rule 12). Refused candidates and `is_protected` don't need either.
+    /// made it (design rule 12). The one place both `scan` and `classify` decide them, so the two
+    /// can't drift. Design rule 9: a process whose working folder can't be read is reported (a
+    /// scan-level `process_unreadable`), it doesn't make the item unknown; only a process list
+    /// that can't be taken at all does. Refused candidates and `is_protected` don't need either.
     fn fill_details(&self, ctx: &Context, item: &mut Leftover) {
         self.check_in_use(ctx, item);
         item.author = ctx.authors.author(item);
@@ -444,7 +476,10 @@ impl Detector {
                 return None;
             }
         }
-        if Identity::of(path).is_ok_and(|id| ctx.never.contains(&id)) || ctx.in_history(path) {
+        if Identity::of(path).is_ok_and(|id| ctx.never.contains(&id))
+            || ctx.never_paths.contains(path)
+            || ctx.in_history(path)
+        {
             return None;
         }
         let name = path.file_name()?;
@@ -505,8 +540,12 @@ pub(crate) struct Context {
     root_ids: HashSet<Identity>,
     /// The roots and all their ancestors: never candidates.
     never: HashSet<Identity>,
+    /// Those of them whose identity couldn't be read, by path (with a scan-level problem).
+    never_paths: HashSet<PathBuf>,
     /// The agents' history folders that exist.
     history: HashSet<Identity>,
+    /// History folders whose identity couldn't be read, by path (with a scan-level problem).
+    history_paths: Vec<PathBuf>,
     repos: Vec<(Identity, PathBuf)>,
     finder: WorktreeFinder,
     /// Each main checkout's newest change, found once.
@@ -531,8 +570,11 @@ enum Found {
 
 impl Context {
     /// True when `path` is an agent history folder or inside one (by identity, so no spelling of
-    /// the path gets around it).
+    /// the path gets around it; by path for a history folder whose identity couldn't be read).
     fn in_history(&self, path: &Path) -> bool {
+        if self.history_paths.iter().any(|h| path.starts_with(h)) {
+            return true;
+        }
         !self.history.is_empty()
             && path
                 .ancestors()

@@ -209,8 +209,13 @@ impl Git {
     /// The repository's object format is checked first (see `empty_tree`); if it can't be read, or
     /// is neither SHA-1 nor SHA-256, the command is not run either.
     /// After the timeout git and everything it started are killed and the result is failed and
-    /// `timed_out`, with "git timed out" in `err`.
+    /// `timed_out`, with "git timed out" in `err`. A command that can show a diff (`log`, `show`,
+    /// `diff`…) without `--no-ext-diff` is refused without running: an external diff is a program
+    /// the repository names.
     pub fn run(&self, args: &[&OsStr], dir: &Path) -> GitOutput {
+        if let Some(command) = missing_no_ext_diff(args) {
+            return GitOutput::refused(&format!("git {command} must be run with --no-ext-diff"));
+        }
         match self.caps() {
             Err(e) => GitOutput::refused(&e.to_string()),
             Ok(caps) if !caps.attr_source => GitOutput::refused(TOO_OLD),
@@ -451,6 +456,35 @@ fn repo_options<'a>(args: &[&'a OsStr]) -> Vec<&'a OsStr> {
         }
     }
     options
+}
+
+/// Commands that can show a diff, so would run `diff.external` or a `diff=<driver>` command.
+const DIFF_COMMANDS: [&str; 10] = [
+    "log",
+    "show",
+    "diff",
+    "diff-tree",
+    "diff-index",
+    "diff-files",
+    "whatchanged",
+    "reflog",
+    "format-patch",
+    "range-diff",
+];
+
+/// The command, when `args` run one of [`DIFF_COMMANDS`] without `--no-ext-diff` among its
+/// options (before any `--`). [`Git::run`] refuses those, so no caller can forget it.
+fn missing_no_ext_diff(args: &[&OsStr]) -> Option<String> {
+    let mut rest = args[repo_options(args).len()..].iter();
+    let command = rest.next()?.to_str()?;
+    if !DIFF_COMMANDS.contains(&command) {
+        return None;
+    }
+    let switched_off = rest
+        .map(|a| a.as_encoded_bytes())
+        .take_while(|a| *a != b"--")
+        .any(|a| a == b"--no-ext-diff");
+    (!switched_off).then(|| command.to_string())
 }
 
 /// The signal that ended the process, if one did.
@@ -836,6 +870,37 @@ mod tests {
         assert!(root.parent().is_none(), "{root:?}");
         let path = std::env::join_paths([root.to_path_buf(), temp.path().join("tools")]).unwrap();
         assert_eq!(find_on_path(&path, Some(root)), Some(tools));
+    }
+
+    #[test]
+    fn diff_producing_commands_must_switch_external_diff_off() {
+        fn args(list: &[&'static str]) -> Vec<&'static OsStr> {
+            list.iter().map(|a| OsStr::new(*a)).collect()
+        }
+        for refused in [
+            &["log", "--name-only", "HEAD"][..],
+            &["show", "HEAD"],
+            &["diff", "HEAD"],
+            &["diff-tree", "-r", "HEAD"],
+            &["diff-index", "HEAD"],
+            &["diff-files"],
+            &["whatchanged"],
+            &["reflog", "show"],
+            &["-C", "dir", "log", "HEAD"],
+            &["log", "HEAD", "--", "--no-ext-diff"],
+        ] {
+            assert!(missing_no_ext_diff(&args(refused)).is_some(), "{refused:?}");
+        }
+        for allowed in [
+            &["log", "--no-ext-diff", "HEAD"][..],
+            &["-c", "x=y", "show", "--no-ext-diff", "HEAD"],
+            &["status", "--porcelain=v2"],
+            &["ls-files", "-z"],
+            &["rev-parse", "--show-toplevel"],
+            &["config", "--list"],
+        ] {
+            assert!(missing_no_ext_diff(&args(allowed)).is_none(), "{allowed:?}");
+        }
     }
 
     #[test]

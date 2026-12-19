@@ -172,8 +172,9 @@ impl AuthorFinder {
         }
     }
 
-    /// The same finder searching at most `max_bytes_per_file` of each file, `chunk_size` bytes at a
-    /// time (tests put matches on chunk edges).
+    /// Tests only: the same finder searching at most `max_bytes_per_file` of each file,
+    /// `chunk_size` bytes at a time (tests put matches on chunk edges).
+    #[doc(hidden)]
     pub fn with_limits(mut self, max_bytes_per_file: u64, chunk_size: usize) -> AuthorFinder {
         self.max_bytes_per_file = max_bytes_per_file;
         self.chunk_size = chunk_size.max(1);

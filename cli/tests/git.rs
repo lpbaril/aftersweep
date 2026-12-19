@@ -144,7 +144,11 @@ fn repo_filter_drivers_are_never_run() {
             .iter()
             .any(|f| f.starts_with(b"1 .M") && f.ends_with(b" README.md"));
         assert!(changed, "{}", String::from_utf8_lossy(&out.out));
-        let out = run(&git, dir, &["diff-files", "--name-only", "-z"]);
+        let out = run(
+            &git,
+            dir,
+            &["diff-files", "--no-ext-diff", "--name-only", "-z"],
+        );
         assert!(out.ok(), "{}", out.err);
     }
     assert!(!marker.exists(), "filter ran");

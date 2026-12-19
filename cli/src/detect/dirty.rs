@@ -404,12 +404,14 @@ struct RepoInfo {
 const INCLUDE_KEYS: &str = "^(include|includeif)\\.";
 
 /// Reads the repository's own config files (never with includes resolved) and its git folders.
-/// An error when they can't be read. `block` is set when `status` must not run here: the config
-/// includes other files, defines filter or textconv commands, names other programs git may start,
-/// or a git folder has `info/attributes`. Reading config executes nothing. Any include at all is
-/// refused, since its target can change between this check and `status`, and
-/// `includeIf "onbranch:"` can make the shared `.git/config` mean something different in each
-/// worktree. So only the files themselves are listed. Nothing is cached.
+/// An error when they can't be read, and a `worktree_redirected` error when git would describe
+/// another folder than `dir` (see [`redirect_settings`] and [`toplevel_is`]): then every fact is
+/// unknown. `block` is set when `status` must not run here: the config includes other files,
+/// defines filter or textconv commands, names other programs git may start, or a git folder has
+/// `info/attributes`. Reading config executes nothing. Any include at all is refused, since its
+/// target can change between this check and `status`, and `includeIf "onbranch:"` can make the
+/// shared `.git/config` mean something different in each worktree. So only the files themselves
+/// are listed. Nothing is cached.
 fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
     let unreadable = |out: &GitOutput| {
         let why = git_failed("reading the repository config", out).text;
@@ -501,6 +503,9 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
         }
         entries.extend(own);
     }
+    if let Some(problem) = redirect_settings(&entries) {
+        return Err(problem);
+    }
     if block.is_none() {
         block = config_programs(&entries).err();
     }
@@ -573,6 +578,8 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
             return Err(unreadable(&worktree));
         }
     }
+    // Whatever the config says, git itself must name this folder as the one it reads.
+    toplevel_is(git, dir)?;
     let ref_storage = ref_storage(git, dir, &common_dir, common_storage.as_deref());
     Ok(RepoInfo {
         git_dir,
@@ -695,6 +702,68 @@ fn configured_remotes(entries: &[ConfigEntry]) -> Vec<String> {
     names
 }
 
+/// Settings that make git read another folder than the checkout's own: `core.worktree` (any
+/// value), or `core.bare` whose last value is not plainly false (a bare key is true), in the
+/// repository's local config or the worktree's own `config.worktree`. `status` and `ls-files` would
+/// then describe that other folder, so a checkout full of work could read as clean.
+fn redirect_settings(entries: &[ConfigEntry]) -> Option<Problem> {
+    let key_is = |e: &&ConfigEntry, key: &str| e.key.eq_ignore_ascii_case(key);
+    let setting = if entries.iter().any(|e| key_is(&e, "core.worktree")) {
+        "core.worktree"
+    } else if entries
+        .iter()
+        .rfind(|e| key_is(e, "core.bare"))
+        .is_some_and(|e| {
+            !matches!(
+                e.value.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                Some("false" | "no" | "off" | "0" | "")
+            )
+        })
+    {
+        "core.bare"
+    } else {
+        return None;
+    };
+    Some(Problem::new(
+        codes::WORKTREE_REDIRECTED,
+        format!(
+            "the checkout's own config sets {setting}, so git would describe another folder; \
+             its commits, uncommitted and ignored files are unknown; ask the user"
+        ),
+    ))
+}
+
+/// Requires `git rev-parse --show-toplevel`, asked from `dir` through the hardened runner, to name
+/// `dir` itself (the same object, links resolved): anything else means `status` would describe
+/// another folder. A run that fails is `git_failed`; another folder, or one that can't be compared,
+/// is `worktree_redirected`.
+fn toplevel_is(git: &Git, dir: &Path) -> Result<(), Problem> {
+    let out = run(git, dir, &["rev-parse", "--show-toplevel"]);
+    if !out.ok() {
+        return Err(git_failed("rev-parse --show-toplevel", &out));
+    }
+    let printed = out.out.strip_suffix(b"\n").unwrap_or(&out.out);
+    let printed = printed.strip_suffix(b"\r").unwrap_or(printed);
+    let top = path_from_git(printed);
+    let same = !printed.is_empty()
+        && match (paths::resolve(&top), paths::resolve(dir)) {
+            (Ok(top), Ok(dir)) => paths::same_path(&top, &dir),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+        .unwrap_or(false);
+    if same {
+        return Ok(());
+    }
+    Err(Problem::new(
+        codes::WORKTREE_REDIRECTED,
+        format!(
+            "git reads {} as this checkout's files, not this folder; its commits, uncommitted \
+             and ignored files are unknown; ask the user",
+            paths::display(&top)
+        ),
+    ))
+}
+
 /// Design rule 2: local or worktree settings that change which new files git shows.
 fn hiding_settings(entries: &[ConfigEntry]) -> Option<Problem> {
     let key = entries
@@ -740,9 +809,11 @@ fn info_exclude(file: &Path) -> Option<Problem> {
     })
 }
 
-/// Refuses config (`key\nvalue\0` entries) that defines filter or textconv commands, or names
-/// another program git may start: gpg (signature checks), pagers, ssh, askpass, credential
-/// helpers, editors and upload-pack hooks. `core.hooksPath` and `core.fsmonitor` are left alone:
+/// Refuses config (`key\nvalue\0` entries) that defines filter, textconv or external diff
+/// commands (`diff.external` too: every diff, log and show here passes `--no-ext-diff`, which the
+/// runner enforces, but nothing that names a program is trusted), or names another program git may
+/// start: gpg (signature checks), pagers, ssh, askpass, credential helpers, editors and
+/// upload-pack hooks. `core.hooksPath` and `core.fsmonitor` are left alone:
 /// every run overrides them, so husky and scalar repos still pass.
 fn config_programs(entries: &[ConfigEntry]) -> Result<(), Problem> {
     for entry in entries {
@@ -759,6 +830,7 @@ fn config_programs(entries: &[ConfigEntry]) -> Result<(), Problem> {
         let program = (key.starts_with("gpg.") && key.ends_with(".program"))
             || [
                 "log.showsignature",
+                "diff.external",
                 "core.pager",
                 "core.sshcommand",
                 "core.askpass",
@@ -860,7 +932,8 @@ fn parse_status(out: &[u8]) -> Option<Vec<Change<'_>>> {
 /// and `core.excludesFile`); its new files are a subset of the `ls-files` list, which also ignores
 /// `info/exclude`. Known limit (as in Swift): `status` trusts the stat data stored in the index, so
 /// an index forged by hand to pair the old blob with an edited file's stat data hides a same-size
-/// edit.
+/// edit. Runs only once [`repo_info`] has confirmed that git reads `dir` itself (no
+/// `core.worktree` or `core.bare`, and `--show-toplevel` names `dir`).
 fn uncommitted(git: &Git, dir: &Path, f: &mut WorkFacts) -> Result<(), TimedOut> {
     let status = checked(
         git,
@@ -982,10 +1055,18 @@ fn uncommitted(git: &Git, dir: &Path, f: &mut WorkFacts) -> Result<(), TimedOut>
         ));
     }
 
+    // Folders git reports as wholly ignored and named like build output: they, and whatever git
+    // also lists inside them (it does, below a folder whose own `.gitignore` ignores it all, as a
+    // tool cache's does), are left out. Nothing else is.
+    let rebuildable: Vec<&[u8]> = ignored
+        .iter()
+        .copied()
+        .filter(|p| is_rebuildable(p))
+        .collect();
     f.ignored_other = Some(
         ignored
             .iter()
-            .filter(|p| !is_rebuildable(p))
+            .filter(|p| !rebuildable.iter().any(|folder| p.starts_with(folder)))
             .map(|p| {
                 (
                     p.ends_with(b"/"),
@@ -1035,18 +1116,17 @@ fn line_endings_only(
     Ok(blobs[0] == blobs[1] && blobs[0] == normalise_crlf(&work))
 }
 
-/// True for an ignored entry that is known build output or a tool cache (design rule 3): one of
-/// its folders is named like one. Every other ignored file (a `.env`, say) is kept like work.
+/// True for an ignored entry that is known build output or a tool cache (design rule 3): a folder
+/// git reports as wholly ignored (`ls-files --directory` prints it with a trailing `/`) whose own
+/// name is one of those. A file git lists by name outside such a folder is never dropped, wherever
+/// it is: git lists it alone because its folder is not wholly ignored (`build/prod.env` next to a
+/// tracked `build/Makefile`), and design rule 3 keeps every such file like uncommitted work.
 fn is_rebuildable(entry: &[u8]) -> bool {
-    let is_dir = entry.ends_with(b"/");
-    let entry = entry.strip_suffix(b"/").unwrap_or(entry);
-    let parts: Vec<&[u8]> = entry.split(|b| *b == b'/').collect();
-    let folders = if is_dir {
-        &parts[..]
-    } else {
-        &parts[..parts.len().saturating_sub(1)]
+    let Some(folder) = entry.strip_suffix(b"/") else {
+        return false;
     };
-    folders.iter().any(|name| is_rebuildable_name(name))
+    let name = folder.rsplit(|b| *b == b'/').next().unwrap_or(folder);
+    is_rebuildable_name(name)
 }
 
 /// For a folder git lists as wholly ignored: true when it holds anything but folders named like

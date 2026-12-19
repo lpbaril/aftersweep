@@ -3,7 +3,8 @@
 
 use super::dirty::work_facts;
 use super::{
-    WORKTREE_DIRS, git_failed, git_gate, is_rebuildable_name, path_from_git, read_small_file, run,
+    WORKTREE_DIRS, git_failed, git_gate, is_rebuildable_name, path_from_git, read_small_file,
+    record_size, run,
 };
 use crate::git::{Git, nul_fields};
 use crate::model::{AgentTag, Kind, Leftover, Problem, codes};
@@ -106,13 +107,14 @@ pub fn inspect_worktree(git: &Git, path: &Path) -> Leftover {
 /// [`inspect_worktree`] with git's list (from inside `path`) already read.
 fn inspect_listed(git: &Git, path: &Path, listed: Result<Vec<WorktreeEntry>, Problem>) -> Leftover {
     let mut item = blank(path, Kind::Worktree);
-    // Stashes live in the shared repository, so removing a linked worktree loses none.
-    item.has_stash = Some(false);
     match listed {
         Err(problem) => item.problems.push(problem),
         Ok(all) => {
             match all.iter().skip(1).find(|e| same(&e.path, path)) {
                 Some(me) => {
+                    // Stashes live in the shared repository, so removing a verified linked
+                    // worktree loses none. Anything not verified keeps it unknown.
+                    item.has_stash = Some(false);
                     item.project = Some(all[0].path.clone());
                     item.branch = me.branch.clone();
                     item.head = me.head.clone();
@@ -734,27 +736,11 @@ fn measure(item: &mut Leftover) {
     measured(item, size);
 }
 
-/// [`measure`] with the walk already done.
+/// [`measure`] with the walk already done. The size follows [`record_size`], as for every other
+/// item: known only when nothing was unreadable, else `None` with `unreadable_entries`.
 fn measured(item: &mut Leftover, size: paths::SizeResult) {
     item.modified = size.newest;
-    if size.unreadable.iter().any(|p| p == &item.path) {
-        item.problems.push(Problem::new(
-            codes::UNREADABLE_ENTRIES,
-            "the folder could not be read",
-        ));
-        return;
-    }
-    item.size = Some(size.bytes);
-    if let Some(first) = size.unreadable.first() {
-        item.problems.push(Problem::new(
-            codes::UNREADABLE_ENTRIES,
-            format!(
-                "{} entries could not be read (first: {}); size and contents are incomplete",
-                size.unreadable.len(),
-                paths::display(first)
-            ),
-        ));
-    }
+    record_size(item, &size);
 }
 
 /// Which agent the path, branch or marker files point to: `codex/` branches and

@@ -203,7 +203,7 @@ fn totals_leave_out_nested_items_and_unknown_sizes_say_so() {
         groups: vec![Group {
             project: None,
             items: vec![outer, inner.clone()],
-            total: 1000,
+            sort_bytes: 1000,
         }],
         protected: Vec::new(),
         problems: Vec::new(),
@@ -220,7 +220,7 @@ fn totals_leave_out_nested_items_and_unknown_sizes_say_so() {
         groups: vec![Group {
             project: None,
             items: vec![unknown, inner],
-            total: 600,
+            sort_bytes: 600,
         }],
         protected: Vec::new(),
         problems: Vec::new(),
@@ -248,7 +248,7 @@ fn long_lists_are_truncated_and_say_so() {
         groups: vec![Group {
             project: None,
             items: vec![big],
-            total: 1,
+            sort_bytes: 1,
         }],
         protected: Vec::new(),
         problems: Vec::new(),
@@ -350,7 +350,7 @@ fn missing_author_with_unreadable_history_is_unknown_not_none() {
         groups: vec![Group {
             project: None,
             items: vec![listed],
-            total: 1,
+            sort_bytes: 1,
         }],
         protected: Vec::new(),
         problems: Vec::new(),

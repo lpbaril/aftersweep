@@ -52,7 +52,7 @@ relative to the item; all others are absolute.
 | `path` | Path | |
 | `project` | Path or null | its main checkout; null = none (or not readable, then with a problem) |
 | `inside` | Path or null | the listed item it is inside; null = none |
-| `size_bytes` | number or null | bytes on disk; null = unknown |
+| `size_bytes` | number or null | bytes on disk; null = unknown (something inside couldn't be read: the item then has `unreadable_entries`). Links, junctions and other reparse points are not followed or counted, and nothing on another volume is entered: their bytes are not in the size |
 | `modified` | string or null | newest change of it or anything in it, RFC 3339 UTC (`2026-12-08T10:11:12Z`); null = unknown |
 | `branch` | string or null | null = none (detached, or not a checkout) |
 | `head` | string or null | commit id; null = none |

@@ -251,7 +251,7 @@ fn groups_are_one_per_project_plus_home_folder() {
     assert!(home.items.iter().any(|i| same(&i.path, &task)));
     for group in &scan.groups {
         let known: u64 = group.items.iter().filter_map(|i| i.size).sum();
-        assert_eq!(group.total, known);
+        assert_eq!(group.sort_bytes, known);
         let mut sorted = group.items.clone();
         sorted.sort_by(|a, b| {
             a.path
@@ -261,7 +261,7 @@ fn groups_are_one_per_project_plus_home_folder() {
         });
         assert_eq!(group.items, sorted);
     }
-    let totals: Vec<u64> = scan.groups.iter().map(|g| g.total).collect();
+    let totals: Vec<u64> = scan.groups.iter().map(|g| g.sort_bytes).collect();
     let mut descending = totals.clone();
     descending.sort_by(|a, b| b.cmp(a));
     assert_eq!(totals, descending);
@@ -751,11 +751,164 @@ fn group_totals_count_nested_items_once() {
     let inner_size = inner.size.expect("known size");
     assert!(inner_size >= 50_000);
     assert!(outer.size.expect("known size") >= inner_size);
-    let all: u64 = scan.groups.iter().map(|g| g.total).sum();
+    let all: u64 = scan.groups.iter().map(|g| g.sort_bytes).sum();
     let tops: u64 = items(&scan)
         .iter()
         .filter(|i| !same(&i.path, &inner.path))
         .filter_map(|i| i.size)
         .sum();
     assert_eq!(all, tops, "{:#?}", scan.groups);
+}
+
+/// A pushed `main`, so only later commits count as unpushed.
+fn push_to_new_remote(fake: &FakeHome, repo: &Path, name: &str) {
+    let origin = fake.root().join(format!("{name}-origin.git"));
+    fake.git(
+        &fake.root(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    fake.git(repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    fake.git(repo, &["push", "-q", "-u", "origin", "main"]);
+}
+
+/// A pristine copy of the fake repo's files somewhere else, for `core.worktree` to point at.
+fn pristine_elsewhere(fake: &FakeHome) -> PathBuf {
+    let elsewhere = dir(&fake.root().join("elsewhere"));
+    fs::write(elsewhere.join("README.md"), "fake repo\n").unwrap();
+    elsewhere
+}
+
+fn assert_redirected(item: &Leftover) {
+    assert!(
+        item.has_problem(codes::WORKTREE_REDIRECTED),
+        "{:?}",
+        item.problems
+    );
+    assert_eq!(item.dirty, None, "{item:#?}");
+    assert_eq!(item.ignored_other, None, "{item:#?}");
+    assert_eq!(item.unpushed, None, "{item:#?}");
+    assert!(item.needs_person());
+}
+
+#[test]
+fn task_clone_whose_config_points_git_elsewhere_is_not_clean() {
+    let fake = FakeHome::new();
+    let clone = fake.repo("tkt262-w20261208-d25-checkout");
+    push_to_new_remote(&fake, &clone, "c");
+    fs::write(clone.join("unsaved.txt"), "only copy\n").unwrap();
+    fs::write(clone.join("README.md"), "edited, not committed\n").unwrap();
+    let before = detector(&fake, 8).classify(&clone).expect("listed");
+    assert!(
+        !before.has_problem(codes::WORKTREE_REDIRECTED),
+        "{:?}",
+        before.problems
+    );
+    assert_eq!(
+        before.dirty,
+        Some(vec![
+            PathBuf::from("README.md"),
+            PathBuf::from("unsaved.txt")
+        ])
+    );
+
+    let elsewhere = pristine_elsewhere(&fake);
+    fake.git(
+        &clone,
+        &["config", "core.worktree", elsewhere.to_str().unwrap()],
+    );
+    let d = detector(&fake, 8);
+    let after = d.classify(&clone).expect("listed");
+    assert_redirected(&after);
+    assert_eq!(after.has_stash, None);
+    let scan = d.scan();
+    let listed = find(&scan, &clone).expect("listed by the scan too");
+    assert_redirected(listed);
+}
+
+#[test]
+fn bare_flag_in_a_task_clone_config_is_not_clean() {
+    let fake = FakeHome::new();
+    let clone = fake.repo("tkt262-w20261208-d25-checkout");
+    push_to_new_remote(&fake, &clone, "c");
+    fs::write(clone.join("unsaved.txt"), "only copy\n").unwrap();
+    fake.git(&clone, &["config", "core.bare", "true"]);
+    let item = detector(&fake, 8).classify(&clone).expect("listed");
+    assert_redirected(&item);
+}
+
+#[test]
+fn linked_worktree_whose_own_config_points_git_elsewhere_is_not_clean() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("code/app");
+    push_to_new_remote(&fake, &repo, "a");
+    let wt = fake.worktree(&repo, "code/app/.worktrees/task-1", None);
+    fs::write(wt.join("unsaved.txt"), "only copy\n").unwrap();
+    let before = detector(&fake, 8).classify(&wt).expect("listed");
+    assert_eq!(before.dirty, Some(vec![PathBuf::from("unsaved.txt")]));
+    assert!(before.problems.is_empty(), "{:?}", before.problems);
+
+    let elsewhere = pristine_elsewhere(&fake);
+    fake.git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    fake.git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "core.worktree",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    let d = detector(&fake, 8);
+    let after = d.classify(&wt).expect("listed");
+    assert_redirected(&after);
+    let scan = d.scan();
+    let listed = find(&scan, &wt).expect("listed by the scan too");
+    assert_redirected(listed);
+    // The other worktrees of the repository read their own folders: unaffected.
+    let sibling = fake.worktree(&repo, "code/app/.worktrees/task-2", None);
+    let item = detector(&fake, 8).classify(&sibling).expect("listed");
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+    assert_eq!(item.dirty, Some(vec![]));
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_with_an_unreadable_entry_has_unknown_size() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    let secret = dir(&wt.join("secret"));
+    fs::write(secret.join("key"), "k").unwrap();
+    let guard = Locked::new(&secret);
+    if fs::read_dir(&secret).is_ok() {
+        eprintln!("skipped: this user can read folders it has no permission for (root?)");
+        return;
+    }
+    let found = detector(&fake, 8).classify(&wt).expect("listed");
+    drop(guard);
+    assert_eq!(found.size, None, "{found:#?}");
+    assert!(found.has_problem(codes::UNREADABLE_ENTRIES), "{found:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn history_folder_whose_identity_cannot_be_read_is_a_scan_problem() {
+    let fake = FakeHome::new();
+    let share = dir(&fake.home().join(".local/share"));
+    dir(&share.join("opencode"));
+    let shown = paths::display(&paths::resolve(&share).unwrap().join("opencode"));
+    let guard = Locked::new(&share);
+    if fs::read_dir(&share).is_ok() {
+        eprintln!("skipped: this user can read folders it has no permission for (root?)");
+        return;
+    }
+    let scan = detector(&fake, 8).scan();
+    drop(guard);
+    assert!(
+        scan.problems
+            .iter()
+            .any(|p| p.code == codes::UNREADABLE_FOLDER && p.text.contains(&shown)),
+        "{shown} in {:?}",
+        scan.problems
+    );
 }

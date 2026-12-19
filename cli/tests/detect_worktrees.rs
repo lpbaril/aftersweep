@@ -1052,3 +1052,106 @@ fn unusual_repo_states_are_never_clean() {
     assert_eq!(found.dirty, Some(paths(&["new.txt"])));
     assert!(found.problems.is_empty(), "{:?}", found.problems);
 }
+
+#[test]
+fn ignored_file_inside_a_tracked_build_folder_is_listed() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    commit_file(&fake, &repo, "build/Makefile", "all:\n");
+    commit_file(&fake, &repo, ".gitignore", "*.env\n");
+    fake.git(&repo, &["push", "-q", "origin", "main"]);
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    // git lists it by name, since `build/` is not wholly ignored: design rule 3 keeps it.
+    fs::write(wt.join("build/prod.env"), "SECRET=1\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.ignored_other, Some(paths(&["build/prod.env"])));
+    assert!(item.needs_person());
+    fs::write(wt.join("top.env"), "SECRET=1\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(
+        item.ignored_other,
+        Some(paths(&["build/prod.env", "top.env"]))
+    );
+}
+
+#[test]
+fn ignored_files_in_a_partly_tracked_node_modules_are_listed() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    commit_file(&fake, &repo, "node_modules/vendored/index.js", "x\n");
+    commit_file(&fake, &repo, ".gitignore", "*.log\n");
+    fake.git(&repo, &["push", "-q", "origin", "main"]);
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fs::write(wt.join("node_modules/vendored/debug.log"), "x\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(
+        item.ignored_other,
+        Some(paths(&["node_modules/vendored/debug.log"]))
+    );
+}
+
+#[test]
+fn wholly_ignored_build_folders_are_still_left_out() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    commit_file(&fake, &repo, ".gitignore", "node_modules/\ntarget\n");
+    fake.git(&repo, &["push", "-q", "origin", "main"]);
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    for file in [
+        "node_modules/a/index.js",
+        "web/node_modules/b.js",
+        "target/debug/app",
+        "crates/x/target/out.o",
+    ] {
+        let path = wt.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x\n").unwrap();
+    }
+    // A tool cache ignores itself from the inside: git lists the folder and its files too.
+    fs::create_dir_all(wt.join(".ruff_cache/0.1")).unwrap();
+    fs::write(
+        wt.join(".ruff_cache/.gitignore"),
+        "# Automatically created by ruff.\n*\n",
+    )
+    .unwrap();
+    fs::write(wt.join(".ruff_cache/0.1/entry"), "x\n").unwrap();
+    fs::write(wt.join(".ruff_cache/CACHEDIR.TAG"), "x\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert_eq!(item.ignored_other, Some(vec![]), "{item:#?}");
+    assert!(item.problems.is_empty(), "{:?}", item.problems);
+}
+
+#[test]
+fn worktree_git_cannot_list_has_unknown_stash() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    let old = git().with_caps(GitCaps {
+        version: (2, 39, 5),
+        attr_source: false,
+    });
+    let item = inspect_worktree(&old, &wt);
+    assert_eq!(item.has_stash, None, "{item:#?}");
+    // A folder git doesn't list as a linked worktree (the main checkout) is unknown too.
+    let main = inspect_worktree(&git(), &repo);
+    assert!(
+        main.has_problem("worktree_unverified"),
+        "{:?}",
+        main.problems
+    );
+    assert_eq!(main.has_stash, None);
+    // A verified linked worktree loses no stash.
+    let listed = inspect_worktree(&git(), &wt);
+    assert_eq!(listed.has_stash, Some(false));
+}
+
+#[test]
+fn external_diff_in_config_is_refused() {
+    let fake = FakeHome::new();
+    let repo = repo_with_remote(&fake, "proj");
+    let wt = fake.worktree(&repo, "wt", Some("x"));
+    fake.git(&repo, &["config", "diff.external", "/bin/false"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(item.has_problem("config_commands"), "{:?}", item.problems);
+    assert_eq!(item.dirty, None);
+}

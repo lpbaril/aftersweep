@@ -68,6 +68,11 @@ pub mod codes {
     pub const OPERATION_IN_PROGRESS: &str = "operation_in_progress";
     /// A worktree folder's state could not be verified against git's own records.
     pub const WORKTREE_UNVERIFIED: &str = "worktree_unverified";
+    /// The checkout's own config points git at another folder (`core.worktree`, or a `core.bare`
+    /// that is not plainly false, in the repository's config or the worktree's `config.worktree`),
+    /// or `git rev-parse --show-toplevel` names a folder other than the one inspected: what git
+    /// would say about uncommitted files describes another folder, so its work facts are unknown.
+    pub const WORKTREE_REDIRECTED: &str = "worktree_redirected";
     /// An entry in git's worktree records could not be read.
     pub const WORKTREE_ENTRY_UNREADABLE: &str = "worktree_entry_unreadable";
     /// Something inside the item could not be read: its size and contents are incomplete.
@@ -117,7 +122,8 @@ pub mod codes {
     /// answer. The text says which. The item is never read as idle.
     pub const IN_USE_UNKNOWN: &str = "in_use_unknown";
     /// Scan-level: a process's working folder could not be read (Linux `/proc/<pid>/cwd`); the
-    /// text names the pid. Processes that ended during the listing are not reported.
+    /// text names the pid. Processes that ended during the listing are not reported. Reported
+    /// only: it doesn't make `in_use` unknown. `classify` also puts it on its one item.
     pub const PROCESS_UNREADABLE: &str = "process_unreadable";
     /// Scan-level: an agent history file or folder could not be read, so an item's author may be
     /// missing.
@@ -195,7 +201,7 @@ pub struct Leftover {
     #[serde(serialize_with = "lossless::opt_paths")]
     pub ignored_other: Option<Vec<PathBuf>>,
     /// Stashes that removing the item would lose (stashes belong to the repository, so a linked
-    /// worktree reports `Some(false)`: removing it loses none).
+    /// worktree git lists as one reports `Some(false)`: removing it loses none).
     pub has_stash: Option<bool>,
     pub in_use: InUse,
     pub markers: Vec<AgentTag>,
@@ -206,15 +212,19 @@ pub struct Leftover {
 }
 
 /// Leftovers that belong to one main checkout (`project`), or to none (`None`: the home folder
-/// group). `items` are sorted by path; `total` is the sum of the sizes that are known, leaving out
-/// items inside another listed item (of any group: see [`enclosing`]), whose bytes that item's size
-/// already counts.
+/// group). `items` are sorted by path. Groups have no total: an item's size can be unknown, and
+/// the outputs say so in their own totals (`output::json`, `output::text`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Group {
     #[serde(serialize_with = "lossless::opt_path")]
     pub project: Option<PathBuf>,
     pub items: Vec<Leftover>,
-    pub total: u64,
+    /// Only for ordering the groups (largest first): the known sizes, leaving out items inside
+    /// another listed item (see [`enclosing`]). An unknown size counts 0 here, so this is not a
+    /// total and is never shown.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub sort_bytes: u64,
 }
 
 /// Kept data (design rule 6), shown for information only: either a candidate the scan refused
