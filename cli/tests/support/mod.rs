@@ -114,3 +114,61 @@ impl FakeHome {
         &self.git_config
     }
 }
+
+/// The argument a script from [`write_script`] answers by exiting at once.
+pub const SCRIPT_PROBE: &str = "--aftersweep-probe";
+
+/// Writes an executable `/bin/sh` script running `body` at `path` and returns `path` once it can
+/// be run. On Linux, starting a program fails with ETXTBSY ("Text file busy") while any process
+/// holds it open for writing, and a test thread that forks while this one writes hands its child
+/// a copy of the write handle until that child starts its own program. So the script is written
+/// under a temporary name, flushed and closed, renamed into place, then run in its probe mode
+/// (its first line exits on [`SCRIPT_PROBE`]) until that works, retrying on ETXTBSY. Once it has
+/// started, no write handle is left and none can appear again: this one is closed, so no later
+/// fork can copy it.
+pub fn write_script(path: &Path, body: &str) -> PathBuf {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .expect("a script file name")
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.writing"));
+    {
+        let mut file = fs::File::create(&temporary).unwrap();
+        write!(
+            file,
+            "#!/bin/sh\nif [ \"$1\" = {SCRIPT_PROBE} ]; then exit 0; fi\n{body}\n"
+        )
+        .unwrap();
+        file.sync_all().unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::rename(&temporary, path).unwrap();
+    #[cfg(unix)]
+    {
+        const TEXT_FILE_BUSY: i32 = 26; // ETXTBSY on Linux (also 26 on macOS and the BSDs)
+        let mut tries = 0;
+        loop {
+            match Command::new(path).arg(SCRIPT_PROBE).status() {
+                Ok(status) => {
+                    assert!(
+                        status.success(),
+                        "{} {SCRIPT_PROBE}: {status}",
+                        path.display()
+                    );
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(TEXT_FILE_BUSY) && tries < 200 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("can't start {}: {e}", path.display()),
+            }
+        }
+    }
+    path.to_path_buf()
+}

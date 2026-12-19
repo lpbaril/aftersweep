@@ -90,13 +90,7 @@ fn sh_path(path: &Path) -> String {
 }
 
 fn script(path: &Path, body: &str) -> PathBuf {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    path.to_path_buf()
+    support::write_script(path, body)
 }
 
 #[test]

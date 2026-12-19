@@ -131,7 +131,9 @@ fn age(modified: SystemTime, now: SystemTime) -> String {
     }
 }
 
-fn author_text(author: Option<&Author>) -> String {
+/// Who made the item. With no author while some agent history couldn't be read, the author is
+/// unknown rather than "not found".
+fn author_text(author: Option<&Author>, history_unreadable: bool) -> String {
     match author {
         Some(Author {
             agent_name,
@@ -144,7 +146,28 @@ fn author_text(author: Option<&Author>) -> String {
                 shown(agent_name)
             )
         }
+        None if history_unreadable => {
+            "author unknown (some agent history could not be read)".to_string()
+        }
         None => "no conversation found".to_string(),
+    }
+}
+
+/// The total of `items` (those not inside another listed item): "12 KB", or "at least 12 KB (2
+/// sizes unknown)".
+fn total_text<'a>(items: impl Iterator<Item = &'a Leftover>) -> String {
+    let (known, unknown) = items.fold((0u64, 0usize), |(known, unknown), item| match item.size {
+        Some(s) => (known.saturating_add(s), unknown),
+        None => (known, unknown + 1),
+    });
+    if unknown == 0 {
+        size(known)
+    } else {
+        format!(
+            "at least {} ({} unknown)",
+            size(known),
+            plural(unknown, "size", "sizes")
+        )
     }
 }
 
@@ -176,6 +199,7 @@ fn item_block(
     places: &Places,
     inside: Option<&Path>,
     now: SystemTime,
+    history_unreadable: bool,
 ) {
     let project = item.project.as_deref();
     let mark = if item.needs_person() {
@@ -254,7 +278,10 @@ fn item_block(
     let _ = writeln!(
         out,
         "      {in_use} · {}",
-        author_text(item.author.as_ref())
+        author_text(
+            item.author.as_ref(),
+            history_unreadable || item.has_problem(codes::HISTORY_UNREADABLE)
+        )
     );
     for problem in &item.problems {
         let _ = writeln!(out, "      - {}", prose(&problem.text));
@@ -272,6 +299,10 @@ pub fn render(scan: &Scan, home: &Path, now: SystemTime) -> String {
         .iter()
         .flat_map(|g| g.items.iter().map(|i| i.path.as_path()))
         .collect();
+    let history_unreadable = scan
+        .problems
+        .iter()
+        .any(|p| p.code == codes::HISTORY_UNREADABLE);
     let mut out = String::new();
     if scan.groups.is_empty() {
         out.push_str("No agent leftovers found.\n");
@@ -286,33 +317,21 @@ pub fn render(scan: &Scan, home: &Path, now: SystemTime) -> String {
             .iter()
             .map(|i| enclosing(&i.path, listed.iter().copied()))
             .collect();
-        let top = group
-            .items
-            .iter()
-            .zip(&insides)
-            .filter(|(_, inside)| inside.is_none());
-        let (known, unknown) = top.fold((0u64, 0usize), |(known, unknown), (item, _)| {
-            match item.size {
-                Some(s) => (known.saturating_add(s), unknown),
-                None => (known, unknown + 1),
-            }
-        });
-        let total = if unknown == 0 {
-            size(known)
-        } else {
-            format!(
-                "at least {} ({} unknown)",
-                size(known),
-                plural(unknown, "size", "sizes")
-            )
-        };
+        let total = total_text(
+            group
+                .items
+                .iter()
+                .zip(&insides)
+                .filter(|(_, inside)| inside.is_none())
+                .map(|(item, _)| item),
+        );
         let _ = writeln!(
             out,
             "\n{title}    {total} · {}",
             plural(group.items.len(), "item", "items")
         );
         for (item, inside) in group.items.iter().zip(insides) {
-            item_block(&mut out, item, &places, inside, now);
+            item_block(&mut out, item, &places, inside, now, history_unreadable);
         }
     }
 
@@ -322,14 +341,19 @@ pub fn render(scan: &Scan, home: &Path, now: SystemTime) -> String {
         .filter_map(|p| Some((p, p.refused.as_ref()?)))
         .collect();
     if !refused.is_empty() {
-        let known: u64 = refused
+        let kept_paths: Vec<&Path> = refused
             .iter()
-            .filter_map(|(_, item)| item.size)
-            .fold(0, u64::saturating_add);
+            .map(|(kept, _)| kept.path.as_path())
+            .collect();
+        let total = total_text(
+            refused
+                .iter()
+                .filter(|(kept, _)| enclosing(&kept.path, kept_paths.iter().copied()).is_none())
+                .map(|(_, item)| *item),
+        );
         let _ = writeln!(
             out,
-            "\nProject data, kept (never offered for removal)    {}",
-            size(known)
+            "\nProject data, kept (never offered for removal)    {total}"
         );
         for (kept, item) in refused {
             let shown_size = item.size.map_or("size unknown".to_string(), size);

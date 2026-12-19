@@ -10,7 +10,7 @@ use aftersweep_core::detect::Detector;
 use aftersweep_core::git::Git;
 use aftersweep_core::inuse::ProcessDirs;
 use aftersweep_core::location::{Location, LocationEnv};
-use aftersweep_core::model::{Group, InUse, Kind, Leftover, Problem, Scan, codes};
+use aftersweep_core::model::{Group, InUse, Kind, Leftover, Problem, Protected, Scan, codes};
 use aftersweep_core::output::{json, text};
 use aftersweep_core::paths;
 use serde_json::Value;
@@ -293,7 +293,78 @@ fn needs_person_when_anything_is_unknown_or_kept() {
     let mut c = clean.clone();
     c.problems.push(Problem::new(codes::CANNOT_CHECK, "x"));
     cases.push(c);
+    for location in [
+        Location::Cloud {
+            provider: "Dropbox".into(),
+        },
+        Location::Network,
+        Location::Wsl,
+        Location::Unknown { reason: "x".into() },
+    ] {
+        let mut c = clean.clone();
+        c.location = location;
+        cases.push(c);
+    }
     for case in cases {
         assert!(case.needs_person(), "{case:#?}");
     }
+}
+
+fn kept(item: Leftover) -> Protected {
+    Protected {
+        path: item.path.clone(),
+        named_in: Vec::new(),
+        named: Vec::new(),
+        refused: Some(item),
+    }
+}
+
+#[test]
+fn kept_total_says_at_least_and_counts_nested_once() {
+    let outer = item(Path::new("/h/data"), Some(5000));
+    let inner = item(Path::new("/h/data/node_modules"), Some(4000));
+    let unknown = item(Path::new("/h/other"), None);
+    let scan = Scan {
+        groups: Vec::new(),
+        protected: vec![kept(outer.clone()), kept(inner)],
+        problems: Vec::new(),
+    };
+    let shown = text::render(&scan, Path::new("/nowhere"), SystemTime::now());
+    assert!(
+        shown.contains("Project data, kept (never offered for removal)    5 KB\n"),
+        "{shown}"
+    );
+    let scan = Scan {
+        groups: Vec::new(),
+        protected: vec![kept(outer), kept(unknown)],
+        problems: Vec::new(),
+    };
+    let shown = text::render(&scan, Path::new("/nowhere"), SystemTime::now());
+    assert!(shown.contains("at least 5 KB (1 size unknown)"), "{shown}");
+}
+
+#[test]
+fn missing_author_with_unreadable_history_is_unknown_not_none() {
+    let listed = item(Path::new("/h/task"), Some(1));
+    let mut scan = Scan {
+        groups: vec![Group {
+            project: None,
+            items: vec![listed],
+            total: 1,
+        }],
+        protected: Vec::new(),
+        problems: Vec::new(),
+    };
+    let shown = text::render(&scan, Path::new("/nowhere"), SystemTime::now());
+    assert!(shown.contains("no conversation found"), "{shown}");
+    scan.problems.push(Problem::new(
+        codes::HISTORY_UNREADABLE,
+        "a history can't be read",
+    ));
+    let shown = text::render(&scan, Path::new("/nowhere"), SystemTime::now());
+    assert!(!shown.contains("no conversation found"), "{shown}");
+    assert!(
+        shown.contains("author unknown (some agent history could not be read)"),
+        "{shown}"
+    );
 }

@@ -41,10 +41,15 @@ fn binary(fake: &FakeHome) -> Command {
 /// A detector 8 days ahead, with no process working anywhere, and Claude Code sessions (if any)
 /// in `claude_projects`.
 fn detector(fake: &FakeHome, claude_projects: PathBuf) -> Detector {
+    detector_with_roots(fake, claude_projects, Vec::new())
+}
+
+/// [`detector`] with `--root` folders.
+fn detector_with_roots(fake: &FakeHome, claude_projects: PathBuf, roots: Vec<PathBuf>) -> Detector {
     let now = SystemTime::now() + Duration::from_secs(8 * DAY);
     Detector::new(
         fake.home(),
-        Vec::new(),
+        roots,
         Git::find().expect("find git"),
         Box::new(FixedClock(now)),
         LocationEnv::new(Vec::new(), false, &fake.home()),
@@ -54,10 +59,19 @@ fn detector(fake: &FakeHome, claude_projects: PathBuf) -> Detector {
 }
 
 fn conversation(fake: &FakeHome, claude: PathBuf, path: &Path) -> (u8, String, String) {
+    conversation_with_roots(fake, claude, path, Vec::new())
+}
+
+fn conversation_with_roots(
+    fake: &FakeHome,
+    claude: PathBuf,
+    path: &Path,
+    roots: Vec<PathBuf>,
+) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = commands::conversation(
-        &detector(fake, claude),
+        &detector_with_roots(fake, claude, roots),
         path,
         &fake.home(),
         &mut out,
@@ -80,6 +94,29 @@ fn version_prints_name_and_version() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with("aftersweep 0.1.0"), "got: {stdout}");
+}
+
+#[test]
+fn fake_home_makes_repos_worktrees_and_old_files() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("code/app");
+    assert!(repo.join(".git").exists());
+
+    let worktree = fake.worktree(&repo, "code/app/.worktrees/task-1", Some("task-1"));
+    assert!(worktree.join("README.md").exists());
+    let detached = fake.worktree(&repo, "code/app/.worktrees/task-2", None);
+    assert!(detached.join("README.md").exists());
+
+    let file = fake.write("notes/old.txt", "hello");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "hello");
+    fake.touch_old(&file, 10);
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    let age = SystemTime::now().duration_since(modified).unwrap();
+    assert!(
+        age >= Duration::from_secs(10 * 24 * 60 * 60 - 60),
+        "{age:?}"
+    );
+    assert!(file.starts_with(fake.home()));
 }
 
 #[test]
@@ -143,15 +180,7 @@ fn conversation_prints_resume_command() {
     let task = fake.home().join("tkt155-w20261208-d25");
     fs::create_dir_all(&task).unwrap();
     fs::write(task.join("notes.txt"), "x").unwrap();
-    let real = paths::resolve(&task).unwrap();
-    let projects = fake.root().join("claude-projects");
-    fs::create_dir_all(projects.join("-x")).unwrap();
-    let cwd = serde_json::to_string(real.to_str().unwrap()).unwrap();
-    fs::write(
-        projects.join("-x").join(format!("{SESSION}.jsonl")),
-        format!("{{\"cwd\":{cwd}}}\n"),
-    )
-    .unwrap();
+    let projects = claude_session_naming(&fake, &task);
 
     let (code, out, err) = conversation(&fake, projects, &task);
     assert_eq!(code, 0, "{err}");
@@ -165,6 +194,62 @@ fn conversation_prints_resume_command() {
     };
     assert_eq!(out, format!("{cd}\nclaude --resume {SESSION}\n"));
     assert!(err.contains("Claude Code"), "{err}");
+}
+
+/// A Claude Code session (`SESSION`) whose history names `item`; returns the projects folder.
+fn claude_session_naming(fake: &FakeHome, item: &Path) -> PathBuf {
+    let real = paths::resolve(item).unwrap();
+    let projects = fake.root().join("claude-projects");
+    fs::create_dir_all(projects.join("-x")).unwrap();
+    let cwd = serde_json::to_string(real.to_str().unwrap()).unwrap();
+    fs::write(
+        projects.join("-x").join(format!("{SESSION}.jsonl")),
+        format!("{{\"cwd\":{cwd}}}\n"),
+    )
+    .unwrap();
+    projects
+}
+
+#[test]
+fn conversation_takes_root_like_scan() {
+    let fake = FakeHome::new();
+    // A task folder outside the home folder: listed only with its folder as a `--root`.
+    let elsewhere = fake.root().join("elsewhere");
+    let task = elsewhere.join("tkt155-w20261208-d25");
+    fs::create_dir_all(&task).unwrap();
+    fs::write(task.join("notes.txt"), "x").unwrap();
+    let projects = claude_session_naming(&fake, &task);
+
+    let (code, out, err) = conversation(&fake, projects.clone(), &task);
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("not a leftover"), "{err}");
+    let (code, out, err) = conversation_with_roots(&fake, projects, &task, vec![elsewhere.clone()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.ends_with(&format!("\nclaude --resume {SESSION}\n")),
+        "{out}"
+    );
+    // The binary accepts it (a missing path: nothing listed, no process list asked).
+    let output = binary(&fake)
+        .arg("conversation")
+        .arg(elsewhere.join("missing"))
+        .arg("--root")
+        .arg(&elsewhere)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn panic_is_exit_1_with_a_message() {
+    let mut err = Vec::new();
+    let code = commands::guarded(|| panic!("injected for the test"), &mut err);
+    assert_eq!(code, 1);
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("internal error"), "{err}");
+    let mut err = Vec::new();
+    assert_eq!(commands::guarded(|| 0, &mut err), 0);
+    assert!(err.is_empty());
 }
 
 #[test]
@@ -218,8 +303,7 @@ fn author(agent: AgentTag, id: Option<&str>) -> Author {
 }
 
 /// Port of Swift's `testOpenConversationScriptRunsResumeCommand`, for the commands the CLI prints
-/// (Codex and Claude Code ids are UUIDs here: design rule 11; bb shows the thread, as the design's
-/// author table says).
+/// (Codex and Claude Code ids are UUIDs here: design rule 11).
 #[test]
 fn open_conversation_script_runs_resume_command() {
     let dir = Path::new("/home/me/Code/my shop's");
@@ -236,7 +320,7 @@ fn open_conversation_script_runs_resume_command() {
     let claude = commands::resume_command(&author(AgentTag::Claude, Some(SESSION)), dir).unwrap();
     assert_eq!(claude.command, format!("claude --resume {SESSION}"));
     let bb = commands::resume_command(&author(AgentTag::Bb, Some("t_9")), dir).unwrap();
-    assert_eq!(bb.command, "bb thread show t_9");
+    assert_eq!(bb.command, "bb thread open t_9");
     // PowerShell also reads the typographic single quotes as quotes.
     let typographic =
         commands::resume_command(&author(AgentTag::Bb, Some("t_9")), Path::new("/a\u{2019}b"))
@@ -283,7 +367,7 @@ fn open_conversation_throws_without_conversation_or_with_bad_id() {
     }
     // Only the validated id and the agent decide the command.
     let open = commands::resume_command(&author(AgentTag::Bb, Some("ok-1")), dir).unwrap();
-    assert_eq!(open.command, "bb thread show ok-1");
+    assert_eq!(open.command, "bb thread open ok-1");
 }
 
 /// Everything under `root`: kind, length, modification time and contents of each entry (links

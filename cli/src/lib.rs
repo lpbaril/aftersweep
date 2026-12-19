@@ -49,36 +49,44 @@ pub struct ScanArgs {
 pub struct ConversationArgs {
     /// The leftover (worktree, task folder, clone or build output)
     pub path: PathBuf,
+    /// An extra folder to scan, as for `scan` (repeatable)
+    #[arg(long = "root", value_name = "folder")]
+    pub roots: Vec<PathBuf>,
 }
 
 /// Runs the command line; returns the process exit code (0 success, 1 refused or failed; the
 /// argument parser exits with 2 on usage errors).
 pub fn run(cli: Cli) -> ExitCode {
-    let mut out = io::stdout().lock();
-    let mut err = io::stderr().lock();
-    let code = match home_and_detector(&cli, &mut err) {
-        None => 1,
-        Some((home, detector)) => match &cli.command {
-            Command::Scan(args) => commands::scan(
-                &detector,
-                args.json,
-                &home,
-                SystemTime::now(),
-                &mut out,
-                &mut err,
-            ),
-            Command::Conversation(args) => {
-                commands::conversation(&detector, &args.path, &home, &mut out, &mut err)
+    let code = commands::guarded(
+        || {
+            let mut out = io::stdout().lock();
+            let mut err = io::stderr().lock();
+            match home_and_detector(&cli, &mut err) {
+                None => 1,
+                Some((home, detector)) => match &cli.command {
+                    Command::Scan(args) => commands::scan(
+                        &detector,
+                        args.json,
+                        &home,
+                        SystemTime::now(),
+                        &mut out,
+                        &mut err,
+                    ),
+                    Command::Conversation(args) => {
+                        commands::conversation(&detector, &args.path, &home, &mut out, &mut err)
+                    }
+                },
             }
         },
-    };
+        &mut io::stderr(),
+    );
     ExitCode::from(code)
 }
 
 fn home_and_detector(cli: &Cli, err: &mut dyn Write) -> Option<(PathBuf, detect::Detector)> {
     let roots = match &cli.command {
         Command::Scan(args) => args.roots.clone(),
-        Command::Conversation(_) => Vec::new(),
+        Command::Conversation(args) => args.roots.clone(),
     };
     let found = commands::home_folder()
         .and_then(|home| commands::live_detector(&home, roots).map(|d| (home, d)));

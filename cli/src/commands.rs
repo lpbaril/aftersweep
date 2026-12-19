@@ -7,7 +7,7 @@ use crate::clock::SystemClock;
 use crate::detect::Detector;
 use crate::git::Git;
 use crate::location;
-use crate::model::{AgentTag, Author};
+use crate::model::{AgentTag, Author, codes};
 use crate::output::{json, text};
 use crate::paths;
 use std::io::Write;
@@ -80,6 +80,21 @@ pub fn scan(
     }
 }
 
+/// Runs `command`; a panic in it is exit 1 with a message on `err` (the panic itself is reported
+/// on stderr by the standard hook), never Rust's exit code 101.
+pub fn guarded(command: impl FnOnce() -> u8, err: &mut dyn Write) -> u8 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(command)) {
+        Ok(code) => code,
+        Err(_) => {
+            let _ = writeln!(
+                err,
+                "aftersweep: internal error; the command stopped (it changes nothing)"
+            );
+            1
+        }
+    }
+}
+
 /// Why no command can reopen an item's conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
@@ -146,9 +161,8 @@ impl ResumeCommand {
 }
 
 /// The command that reopens `author`'s conversation in `folder` (port of Swift's
-/// `checkedOpenCommand`): `codex resume <id>`, `claude --resume <id>` or `bb thread show <id>`
-/// (the design's author table; the Mac app opens bb threads with `bb thread open`). The id is
-/// checked again here, whatever found it.
+/// `checkedOpenCommand`): `codex resume <id>`, `claude --resume <id>` or `bb thread open <id>`
+/// (as Swift, R21). The id is checked again here, whatever found it.
 pub fn resume_command(author: &Author, folder: &Path) -> Result<ResumeCommand, OpenError> {
     let id = author
         .conversation_id
@@ -160,7 +174,7 @@ pub fn resume_command(author: &Author, folder: &Path) -> Result<ResumeCommand, O
     let words: &[&str] = match author.agent {
         AgentTag::Codex => &["codex", "resume", id],
         AgentTag::Claude => &["claude", "--resume", id],
-        AgentTag::Bb => &["bb", "thread", "show", id],
+        AgentTag::Bb => &["bb", "thread", "open", id],
     };
     Ok(ResumeCommand {
         folder: folder.to_path_buf(),
@@ -188,10 +202,12 @@ pub fn conversation(
         return 1;
     };
     let Some(author) = &item.author else {
-        let _ = writeln!(
-            err,
-            "aftersweep: no conversation found for {shown}: no agent history names it"
-        );
+        let why = if item.has_problem(codes::HISTORY_UNREADABLE) {
+            "some agent history could not be read, so its author is unknown"
+        } else {
+            "no agent history names it"
+        };
+        let _ = writeln!(err, "aftersweep: no conversation found for {shown}: {why}");
         return 1;
     };
     let folder = match &item.project {

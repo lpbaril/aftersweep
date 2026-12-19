@@ -646,19 +646,15 @@ fn listed_worktree_git_cannot_inspect_is_a_scan_problem() {
 /// A git that fails `check-ignore` and runs everything else with the real one.
 #[cfg(unix)]
 fn git_failing_check_ignore(fake: &FakeHome) -> Git {
-    use std::os::unix::fs::PermissionsExt;
     let real = git().executable().to_path_buf();
-    let script = dir(&fake.root().join("fake-git")).join("git");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = check-ignore ]; then\n    \
-             echo 'fatal: check-ignore refused' >&2\n    exit 128\n  fi\ndone\nexec '{}' \"$@\"\n",
+    let script = support::write_script(
+        &dir(&fake.root().join("fake-git")).join("git"),
+        &format!(
+            "for a in \"$@\"; do\n  if [ \"$a\" = check-ignore ]; then\n    \
+             echo 'fatal: check-ignore refused' >&2\n    exit 128\n  fi\ndone\nexec '{}' \"$@\"",
             real.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     Git::at(&script, Duration::from_secs(60)).unwrap()
 }
 
@@ -735,4 +731,31 @@ fn worktree_whose_git_names_another_checkout_is_a_scan_problem() {
         "{:#?}",
         scan.problems
     );
+}
+
+#[test]
+fn group_totals_count_nested_items_once() {
+    let fake = FakeHome::new();
+    // A task clone is also a main checkout of the scan: its ignored build output is listed too,
+    // inside the clone, whose size already counts it.
+    let clone = fake.repo("tkt262-w20261208-d25-checkout");
+    fs::write(clone.join(".gitignore"), "node_modules/\n").unwrap();
+    add_commit(&fake, "ignore", &clone);
+    let modules = dir(&clone.join("node_modules/pkg"));
+    fs::write(modules.join("index.js"), "x".repeat(50_000)).unwrap();
+    let scan = detector(&fake, 40).scan();
+    let outer = find(&scan, &clone).expect("the task clone is listed");
+    assert_eq!(outer.kind, Kind::TaskClone);
+    let inner = find(&scan, &clone.join("node_modules")).expect("its build output is listed");
+    assert_eq!(inner.kind, Kind::Regenerable);
+    let inner_size = inner.size.expect("known size");
+    assert!(inner_size >= 50_000);
+    assert!(outer.size.expect("known size") >= inner_size);
+    let all: u64 = scan.groups.iter().map(|g| g.total).sum();
+    let tops: u64 = items(&scan)
+        .iter()
+        .filter(|i| !same(&i.path, &inner.path))
+        .filter_map(|i| i.size)
+        .sum();
+    assert_eq!(all, tops, "{:#?}", scan.groups);
 }

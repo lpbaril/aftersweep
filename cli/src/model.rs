@@ -283,12 +283,14 @@ impl Leftover {
     }
 
     /// True when a person must look before this item could go: it has any problem, something may
-    /// be working in it (`in_use` is not `No`), or it holds (or may hold) work: unpushed commits,
+    /// be working in it (`in_use` is not `No`), it is not known to be on a local disk (design rule
+    /// 10: anything else is report-only), or it holds (or may hold) work: unpushed commits,
     /// uncommitted files, stashes or other ignored files, unknown or not none. Stage 1 never calls
     /// anything safe to remove; stage 2 builds on this.
     pub fn needs_person(&self) -> bool {
         !self.problems.is_empty()
             || self.in_use != InUse::No
+            || self.location != Location::Local
             || self.unpushed != Some(0)
             || self.has_stash != Some(false)
             || !self.dirty.as_ref().is_some_and(Vec::is_empty)

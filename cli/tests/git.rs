@@ -35,13 +35,7 @@ fn sh_path(path: &Path) -> String {
 
 /// Writes an executable shell script.
 fn script(path: &Path, body: &str) -> PathBuf {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    path.to_path_buf()
+    support::write_script(path, body)
 }
 
 /// Changes the content but not the size (README is 10 bytes), with a newer mtime, so git can only

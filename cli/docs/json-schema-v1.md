@@ -63,11 +63,11 @@ relative to the item; all others are absolute.
 | `has_stash` | bool or null | null = unknown |
 | `in_use` | InUse | |
 | `markers` | array of string | agents its path, branch or marker files point to: `codex`, `claude`, `bb` |
-| `author` | Author or null | null = no conversation or marker found (no problem: informational) |
+| `author` | Author or null | null = no conversation or marker found (no problem: informational). When the document's `problems` hold a `history_unreadable`, a null author may only mean that history couldn't be read: treat it as unknown |
 | `location` | Location | |
 | `problems` | array of Problem | |
 | `removable` | bool | always `false` in stage 1 |
-| `needs_person` | bool | `true` when it has any problem, `in_use` is not `no`, or `unpushed`, `dirty`, `has_stash` or `ignored_other` is unknown or not none |
+| `needs_person` | bool | `true` when it has any problem, `in_use` is not `no`, `location` is not `local`, or `unpushed`, `dirty`, `has_stash` or `ignored_other` is unknown or not none |
 
 An item without a repository (an orphaned worktree folder, a task folder that is not a clone) has
 `unpushed: 0`, `has_stash: false`, `ignored_other` empty and every file in `dirty`, since nothing

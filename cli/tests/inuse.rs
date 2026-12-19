@@ -91,15 +91,9 @@ fn lsof_that_hangs_or_fails_means_unknown_not_idle() {
     #[cfg(unix)]
     {
         use aftersweep_core::inuse::lsof_dirs;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
         let tmp = tempfile::TempDir::new().unwrap();
-        let script = |name: &str, body: &str| {
-            let path = tmp.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
+        let script = |name: &str, body: &str| support::write_script(&tmp.path().join(name), body);
         let hang = script("slow-lsof", "exec sleep 20");
         let fail = script("bad-lsof", "exit 1");
         let empty = script("empty-lsof", "exit 0");
@@ -396,7 +390,6 @@ fn too_many_files_to_check_for_open_handles_is_unknown() {
 /// A fake `lsof` that prints `names` as `n` lines of one process each (as lsof's text).
 #[cfg(unix)]
 fn fake_lsof(dir: &Path, names: &[&[u8]]) -> ProcessDirs {
-    use std::os::unix::fs::PermissionsExt;
     let mut out = Vec::new();
     for (pid, name) in names.iter().enumerate() {
         out.extend_from_slice(format!("p{}\nfcwd\nn", pid + 1).as_bytes());
@@ -405,10 +398,8 @@ fn fake_lsof(dir: &Path, names: &[&[u8]]) -> ProcessDirs {
     }
     let text = dir.join("lsof-out.txt");
     fs::write(&text, out).unwrap();
-    let script = dir.join("lsof");
     let quoted = text.to_str().unwrap().replace('\'', r"'\''");
-    fs::write(&script, format!("#!/bin/sh\nexec cat '{quoted}'\n")).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = support::write_script(&dir.join("lsof"), &format!("exec cat '{quoted}'"));
     aftersweep_core::inuse::lsof_dirs(&script, Duration::from_secs(10))
 }
 
@@ -492,15 +483,11 @@ fn lsof_escaped_names_are_read_back() {
 #[cfg(unix)]
 #[test]
 fn lsof_runs_in_the_c_locale() {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::TempDir::new().unwrap();
-    let script = bin.path().join("lsof");
-    fs::write(
-        &script,
-        "#!/bin/sh\nprintf 'p1\\nfcwd\\nn/%s\\n' \"$LC_ALL\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = support::write_script(
+        &bin.path().join("lsof"),
+        "printf 'p1\\nfcwd\\nn/%s\\n' \"$LC_ALL\"",
+    );
     assert_eq!(
         aftersweep_core::inuse::lsof_dirs(&script, Duration::from_secs(10)),
         ProcessDirs::Known(vec![PathBuf::from("/C")])
