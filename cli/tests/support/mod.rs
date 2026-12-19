@@ -65,11 +65,30 @@ impl FakeHome {
         path
     }
 
-    /// Sets the access and modification times of `path` to `days` days ago.
+    /// Sets the access and modification times of `path` (a file or a folder, not followed if a
+    /// link) to `days` days ago. On Windows the handle asks only for FILE_WRITE_ATTRIBUTES, which a
+    /// read-only file (git's object files) grants, with backup semantics so a folder opens too:
+    /// `filetime` asks for write access, which a read-only file refuses. No attribute is changed.
     pub fn touch_old(&self, path: &Path, days: u64) {
         let when = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
-        let time = filetime::FileTime::from_system_time(when);
-        filetime::set_file_times(path, time, time).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let file = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap_or_else(|e| panic!("open {} to age it: {e}", path.display()));
+            file.set_times(fs::FileTimes::new().set_accessed(when).set_modified(when))
+                .unwrap_or_else(|e| panic!("age {}: {e}", path.display()));
+        }
+        #[cfg(not(windows))]
+        {
+            let time = filetime::FileTime::from_system_time(when);
+            filetime::set_file_times(path, time, time).unwrap();
+        }
     }
 
     /// Runs the plain test git (fixed identity, empty global and system config) and checks it succeeded.

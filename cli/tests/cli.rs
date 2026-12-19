@@ -120,6 +120,32 @@ fn fake_home_makes_repos_worktrees_and_old_files() {
 }
 
 #[test]
+fn touch_old_ages_read_only_files_and_folders() {
+    let fake = FakeHome::new();
+    let file = fake.write("objects/ab/cdef", "blob");
+    let folder = file.parent().unwrap().to_path_buf();
+    let mut read_only = fs::metadata(&file).unwrap().permissions();
+    read_only.set_readonly(true);
+    fs::set_permissions(&file, read_only).unwrap();
+    for path in [&file, &folder] {
+        fake.touch_old(path, 40);
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        let age = SystemTime::now().duration_since(modified).unwrap();
+        assert!(
+            age >= Duration::from_secs(40 * DAY - 60),
+            "{}: {age:?}",
+            path.display()
+        );
+    }
+    // Aging changed no attribute.
+    let mut writable = fs::metadata(&file).unwrap().permissions();
+    assert!(writable.readonly());
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    fs::set_permissions(&file, writable).unwrap();
+}
+
+#[test]
 fn usage_errors_exit_2() {
     let fake = FakeHome::new();
     for args in [
@@ -229,6 +255,17 @@ fn conversation_takes_root_like_scan() {
         out.ends_with(&format!("\nclaude --resume {SESSION}\n")),
         "{out}"
     );
+    // A root itself, and a folder holding it, are not leftovers.
+    for folder in [elsewhere.clone(), fake.root()] {
+        let (code, out, err) = conversation_with_roots(
+            &fake,
+            fake.root().join("no-claude-history"),
+            &folder,
+            vec![elsewhere.clone()],
+        );
+        assert_eq!(code, 1, "{}: {out}", folder.display());
+        assert!(err.contains("not a leftover"), "{err}");
+    }
     // The binary accepts it (a missing path: nothing listed, no process list asked).
     let output = binary(&fake)
         .arg("conversation")

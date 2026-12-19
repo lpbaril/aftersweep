@@ -63,7 +63,7 @@ aftersweep trash <path>... --reason "why" [--save-changes] [--owner "…"] [--ro
 aftersweep trash --record "what you did" --reason "why" [--owner "…"] [--size <bytes>]
 aftersweep review <project> [--agent claude|codex|gemini|opencode|cursor] [--root <folder>]...
 aftersweep history [--json]
-aftersweep conversation <path>
+aftersweep conversation <path> [--root <folder>]...
 ```
 - One `trash`/`propose` grammar for every kind: the CLI classifies each path itself (worktree,
   task folder, clone, regenerable output) and applies that kind's rule; `--worktree` is accepted as
