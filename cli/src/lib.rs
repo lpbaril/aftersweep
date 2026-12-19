@@ -1,8 +1,10 @@
 //! Core of the `aftersweep` command line: read-only scanning of agent leftovers.
 
+pub mod authors;
 pub mod clock;
 pub mod detect;
 pub mod git;
+pub mod inuse;
 pub mod location;
 pub mod model;
 pub mod paths;

@@ -6,8 +6,7 @@ use super::{
     WORKTREE_DIRS, git_failed, git_gate, is_rebuildable_name, path_from_git, read_small_file, run,
 };
 use crate::git::{Git, nul_fields};
-use crate::location::Location;
-use crate::model::{AgentTag, InUse, Kind, Leftover, Problem, codes};
+use crate::model::{AgentTag, Kind, Leftover, Problem, codes};
 use crate::paths::{self, same_path};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -548,39 +547,54 @@ enum EntryMatch {
 /// Whether an entry in `<common>/worktrees` has a `gitdir` naming one of `mine` (folder paths,
 /// folded) or its `.git`; `Unreadable` names what couldn't be read.
 fn entries_name(mine: &HashSet<String>, common: &Path) -> EntryMatch {
+    match entries_naming(mine, common, true) {
+        Ok(found) if found.is_empty() => EntryMatch::None,
+        Ok(_) => EntryMatch::Match,
+        Err(path) => EntryMatch::Unreadable(path),
+    }
+}
+
+/// The entries in `<common>/worktrees` whose `gitdir` names one of `mine` (folder paths, folded)
+/// or its `.git`; only the first when `first_only`. `Err` names what couldn't be read.
+fn entries_naming(
+    mine: &HashSet<String>,
+    common: &Path,
+    first_only: bool,
+) -> Result<Vec<PathBuf>, PathBuf> {
     let entries = common.join("worktrees");
     match fs::symlink_metadata(&entries) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return EntryMatch::None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Ok(meta) if meta.is_dir() => {}
-        _ => return EntryMatch::Unreadable(entries),
+        _ => return Err(entries),
     }
     let Ok(ids) = fs::read_dir(&entries) else {
-        return EntryMatch::Unreadable(entries);
+        return Err(entries);
     };
+    let mut found = Vec::new();
     for id in ids {
         let Ok(id) = id else {
-            return EntryMatch::Unreadable(entries);
+            return Err(entries);
         };
         let entry = id.path();
         // Only folders are entries; a stray file there is nothing git reads.
         match fs::metadata(&entry) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => continue,
-            Err(_) => return EntryMatch::Unreadable(entry),
+            Err(_) => return Err(entry),
         }
         let gitdir_file = entry.join("gitdir");
         match fs::symlink_metadata(&gitdir_file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return EntryMatch::Unreadable(gitdir_file),
+            Err(_) => return Err(gitdir_file),
             Ok(_) => {}
         }
         let Ok(raw) = read_small_file(&gitdir_file, 64 * 1024) else {
-            return EntryMatch::Unreadable(gitdir_file);
+            return Err(gitdir_file);
         };
         let raw = String::from_utf8_lossy(&raw);
         let named = raw.trim();
         if named.is_empty() {
-            return EntryMatch::Unreadable(gitdir_file);
+            return Err(gitdir_file);
         }
         // Relative: against the entry folder.
         let git_file = entry.join(named);
@@ -592,10 +606,51 @@ fn entries_name(mine: &HashSet<String>, common: &Path) -> EntryMatch {
             physical(&git_file).parent().map(Path::to_path_buf),
         ];
         if folders.iter().flatten().any(|f| mine.contains(&folded(f))) {
-            return EntryMatch::Match;
+            found.push(entry);
+            if first_only {
+                break;
+            }
         }
     }
-    EntryMatch::None
+    Ok(found)
+}
+
+/// The admin folder `<common>/worktrees/<id>` of the linked worktree at `path`, whose main
+/// checkout is `repo`: the one entry of git's records whose `gitdir` points back to it (found from
+/// git's side, never from the worktree's own `.git` text). An error, saying why, when the records
+/// can't be read or not exactly one entry names it.
+pub(crate) fn admin_folder(path: &Path, repo: &Path) -> Result<PathBuf, String> {
+    let Some(commons) = common_dirs(repo) else {
+        return Err(format!(
+            "{} could not be read",
+            paths::display(&repo.join(".git").join("commondir"))
+        ));
+    };
+    let mine: HashSet<String> = [lexical(path), lenient_resolve(path), physical(path)]
+        .iter()
+        .map(|p| folded(p))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for common in commons {
+        if !seen.insert(folded(&common)) {
+            continue;
+        }
+        match entries_naming(&mine, &common, false) {
+            Ok(entries) => found.extend(entries),
+            Err(unread) => {
+                return Err(format!(
+                    "git's worktree record {} could not be read",
+                    paths::display(&unread)
+                ));
+            }
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err("no worktree record of its main checkout names it".to_string()),
+        many => Err(format!("{} worktree records name it", many.len())),
+    }
 }
 
 /// `path` with links resolved; when it doesn't exist, its nearest existing ancestor resolved plus
@@ -670,28 +725,7 @@ fn same(a: &Path, b: &Path) -> bool {
 
 /// An item with nothing known yet.
 pub(crate) fn blank(path: &Path, kind: Kind) -> Leftover {
-    Leftover {
-        path: path.to_path_buf(),
-        kind,
-        project: None,
-        size: None,
-        modified: None,
-        branch: None,
-        head: None,
-        detached: false,
-        unpushed: None,
-        dirty: None,
-        ignored_other: None,
-        has_stash: None,
-        in_use: InUse::Unknown {
-            why: "not checked yet".to_string(),
-        },
-        markers: Vec::new(),
-        location: Location::Unknown {
-            reason: "not classified yet".to_string(),
-        },
-        problems: Vec::new(),
-    }
+    Leftover::new(path, kind)
 }
 
 /// Size and newest modification time; what couldn't be read is a problem.

@@ -47,7 +47,26 @@ A Swift test that cannot apply off the Mac is listed here with one line saying w
 | `testTaskCloneNamedByAnotherProjectStaysProtected` | `protect::task_clone_named_by_another_project_stays_protected` | ported |
 | `testOtherProjectNamingTheRootStillProtectsWorktrees` | `protect::other_project_naming_the_root_still_protects_worktrees` | ported |
 | `testIsProtectedAgreesWithListingForProjectRootNamed` | `protect::is_protected_agrees_with_listing_for_project_root_named` | ported (`Detector::is_protected` against `scan`; Rust has no batch `classify([url])`, so `classify` is checked per path) |
-| `testWorktreeChangedTodayOrWithProcessInsideIsInUse`, `testLsofThatHangsOrFailsMeansUnknownNotIdle` | — | come with the in-use check (Task 8); the scan leaves `in_use` unknown |
+| `testWorktreeChangedTodayOrWithProcessInsideIsInUse` | `inuse::worktree_changed_today_or_with_process_inside_is_in_use` | ported (process list injected; the clock is set ahead instead of ageing the folders) |
+| `testLsofThatHangsOrFailsMeansUnknownNotIdle` | `inuse::lsof_that_hangs_or_fails_means_unknown_not_idle` | ported; the fake `lsof` scripts are Unix only (`#!/bin/sh`), the real `/usr/sbin/lsof` is run on macOS only, and the detector part (an unknown process list makes the item unknown with `in_use_unknown`) runs everywhere |
+| `testCodexConversationFoundNearPath` | `authors::codex_conversation_found_near_path` | ported; `safeOpenCommand` is not (opening a conversation is stage 2) |
+| `testClaudeSessionIsTheFileName` | `authors::claude_session_is_the_file_name` | ported with UUID session names: `abc-123` is not a Claude Code id and is dropped (design rule 11); `safeOpenCommand` is not ported (stage 2) |
+| `testMarkerOnlyGivesAuthorWithoutConversation` | `authors::marker_only_gives_author_without_conversation` | ported (`matched: false`) |
+| `testNothingFoundGivesNil` | `authors::nothing_found_gives_nil` | ported (also: no problem for history folders that don't exist) |
+| `testBbSearchGivesThreadId` | `authors::bb_search_gives_thread_id` | ported (bb's search injected as a closure, as in Swift); `safeOpenCommand` is not (stage 2) |
+| `testHugeFileIsReadInChunksAndCapped` | `authors::huge_file_is_read_in_chunks_and_capped` | ported |
+| `testSuggestedAgentIsMajorityInstalled` | `authors::suggested_agent_is_majority_installed` | ported; the Mac app's settings aren't read, so the fallback is `NO_SETTINGS_FALLBACK` (Claude Code, design rule 12) |
+| `testNewestMatchingClaudeSessionWinsByModificationDate` | `authors::newest_matching_claude_session_wins_by_modification_date` | ported |
+| `testPathStraddlingChunkEdgeIsFound` | `authors::path_straddling_chunk_edge_is_found` | ported |
+| `testUUIDWindowReachesBackIntoPreviousChunk` | `authors::uuid_window_reaches_back_into_previous_chunk` | ported |
+| `testUUIDWindowCoversIDSpanningChunkEdge` | `authors::uuid_window_covers_id_spanning_chunk_edge` | ported |
+| `testLongerPathIsNotAMatchEvenAtChunkEnd` | `authors::longer_path_is_not_a_match_even_at_chunk_end` | ported |
+| `testParseBbSearch` | `authors::parse_bb_search` | ported |
+| `testBriefStartsWithItsSignature` | `authors::brief_starts_with_its_signature` | partly ported: the CLI doesn't write briefs yet (stage 2), so only the signature's own rules (one line, plain ASCII, no quote or slash, the legacy one kept) are checked |
+| `testNewerClaudeReviewSessionIsNotTheAuthor` | `authors::newer_claude_review_session_is_not_the_author` | ported |
+| `testCodexReviewSessionIsNotTheAuthor` | `authors::codex_review_session_is_not_the_author` | ported |
+| `testReviewSessionFromBeforeTheRenameIsNotTheAuthor` | `authors::review_session_from_before_the_rename_is_not_the_author` | ported |
+| `testBbReviewThreadIsNotTheAuthor` | `authors::bb_review_thread_is_not_the_author` | ported |
 
 ## Worktrees and uncommitted work (`detect/`, design rules 2 and 3)
 
@@ -171,3 +190,25 @@ Problem codes added (`model::codes`). The first four refuse the candidate; `cann
 The repository search walks every candidate, build output included, once, and leaves nothing out silently. The only entries it doesn't enter are: a `.git` below the top (a refusal: `nested_repository`); links (each resolved and checked; refusal or `cannot_check`); and folders it stops at (depth, entry limit, unreadable, another volume: `cannot_check`). A worktree's, clone's or orphan's own top-level `.git` (any case, as the walk matches it) is walked too, but is not a repository inside it. An entry named `HEAD` is walked like any other; a folder holding `HEAD`, `objects/` and `refs/` is a bare repository (`nested_repository`). Entries it can't read add `cannot_check` and `unreadable_entries` (if not already there). `Detector::with_search_entries` lowers the entry limit (tests use it).
 
 Residuals: a named path on a slow or automounted volume is looked up (`lstat`) when the guard is read, as Swift's `realpath` did. The guard is read once per scan, `classify` or `is_protected` call.
+
+## Authors and in-use (`authors.rs`, `inuse.rs`, design rules 9, 11 and 12)
+
+Problem codes added (`model::codes`):
+
+| Code | When |
+| --- | --- |
+| `in_use_unknown` | on an item: whether something is working in it couldn't be checked completely (`in_use` is `Unknown`; the text says why). Every `Unknown` carries it |
+| `process_unreadable` | scan level (Linux): one process's working folder couldn't be read for a reason other than the process having ended; the text names its pid |
+| `history_unreadable` | scan level: an agent history file or folder exists but couldn't be read; authors recorded there are not shown |
+
+In use (port of `liveProcessDirectories`, `processDirectories`, `inUse` and `recentlyChanged`). `in_use` is `Yes` when any check says so, `Unknown` (with `in_use_unknown`) when no check said yes and any couldn't run, and `No` only when every check that applies on this system ran clean:
+- Processes: macOS runs `/usr/sbin/lsof -a -d cwd -Fn` exactly as Swift (30 s, killed with everything it started on timeout; failure, timeout or an empty list is `Unknown`). Linux reads `/proc/<pid>/cwd` of the processes the current user (`geteuid`) owns; a process that ended while listing is ignored, one whose folder can't be read otherwise is `process_unreadable`, and only a `/proc` that can't be listed (or where no process could be read) is `Unknown`. A process is in an item when its folder is the item or inside it, by path components, or with its links resolved and its folders compared by identity: never as lowercased strings. The list is taken once per scan or `classify` call, when the first item needs it.
+- Windows can't see a process sitting in a folder (a terminal open there, say): `process_dirs` is `Known([])` there, and in-use relies on git's locks, the 24-hour rule and the Restart Manager: the files directly under the item (at most 1,000; more is `Unknown`) are registered in one Restart Manager session, and any process holding one open makes the item `Yes`; a session that fails is `Unknown`. Folders opened by a process and files deeper down are not seen. A file another process opened without sharing (a sharing violation when it is touched) is left to stage 2, where removal meets it. `inuse::file_held_open_makes_item_in_use` is Windows only and has not been run yet (only CI runs it). The README (still to come) must say this.
+- Git's locks (*new*): `index.lock` in the item's real admin folder: a linked worktree's `<common>/worktrees/<id>`, found from git's records (the one entry whose `gitdir` names the folder; none, several, or records that can't be read make it `Unknown`), never from the worktree's own `.git` text; for build output its main checkout's git folder; for a task clone its own. An admin folder that can't be read is `Unknown`. Swift lists no agent lock files inside items, so `AGENT_LOCK_FILES` is empty.
+- 24 hours: a change within the last 24 hours of the clock is `Yes`, by Swift's change-time walk over the item: everything in it, except folders named like build output directly in it, and of a `.git` directly in it only `index`, `HEAD`, `logs/HEAD` and `FETCH_HEAD`; links not followed, other volumes not entered. A walk that couldn't read everything can say `Yes`, never `No` (`Unknown`). Swift applied this rule to worktrees and orphans only; here it applies to every item, which only makes more items in use.
+
+Authors (port of `LeftoverAuthors.swift`): Codex files first (`~/.codex/state_*.sqlite`, `thread_history_*.sqlite`, `archived_sessions/*`, by name), then Claude Code sessions newest first (project folders named after the item or its main checkout, else all), then bb's search (`~/.local/bin/bb thread search <path> --json --limit 50`, 3 s), then the item's markers (`matched: false`, no conversation). Limits, chunking (4 MiB, overlapping by the needle's length less one), whole-path matching (the next byte, even past a chunk, must not be `[0-9A-Za-z-_.]`), the nearest UUID within 4,096 bytes, and the review exclusions (a Codex match with a brief signature within 64 KiB is skipped; a Claude session holding one is skipped; bb threads found by searching the signatures are skipped) are as Swift. Differences, all new:
+- Windows paths are also searched as written with `/` for `\` and JSON-escaped (`\\`), and without a `\\?\` prefix; Claude Code project folder names also turn `\` and `:` into `-`.
+- Conversation ids are checked (design rule 11): a lowercase UUID for Codex and Claude Code, Swift's `isValidConversationID` for bb; anything else is skipped (the search goes on) and never shown.
+- A history file that exists but can't be read (not a regular file, a link, permission) is `history_unreadable` at scan level; Swift skipped it silently. Files are opened without following links and non-blocking on Unix. A history folder that doesn't exist is no problem, and an author not found is `author: null` with no problem.
+- `find_author` returns the problems with the author, and `HistorySources` takes bb's search as a closure (tests inject it, as Swift's tests do) instead of a path; `HistorySources::live` reads only the standard locations under the home folder.

@@ -6,14 +6,16 @@ pub mod roots;
 pub mod tasks;
 pub mod worktrees;
 
+use crate::authors::{AuthorFinder, HistorySources};
 use crate::clock::Clock;
 use crate::git::{Git, GitOutput, TOO_OLD};
+use crate::inuse::{self, ProcessDirs};
 use crate::location::{self, LocationEnv};
-use crate::model::{Group, Kind, Leftover, Problem, Protected, Scan, codes};
+use crate::model::{Group, InUse, Kind, Leftover, Problem, Protected, Scan, codes};
 use crate::paths::{self, Identity, SizeResult};
 use crate::protect::{self, ProjectDataGuard};
 use roots::{GitMarker, by_bytes, git_marker, is_standard_home_folder, join_rel, visible_children};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Display;
@@ -27,8 +29,8 @@ use worktrees::WorktreeFinder;
 /// Finds agent leftovers under the scan roots: linked and orphaned worktrees of the main checkouts
 /// there, task folders and task clones directly in a root, and ignored build output in idle main
 /// checkouts. Candidates that design rule 6 refuses (protected project data, what they hold) are
-/// never listed: the scan shows them under `protected`. It only reads. `in_use` is left unknown
-/// here (filled in by the in-use check).
+/// never listed: the scan shows them under `protected`. It only reads. Every item gets whether
+/// something is working in it (design rule 9) and, when found, who made it (design rule 12).
 pub struct Detector {
     home: PathBuf,
     extra_roots: Vec<PathBuf>,
@@ -36,7 +38,12 @@ pub struct Detector {
     clock: Box<dyn Clock>,
     location: LocationEnv,
     limits: protect::SearchLimits,
+    processes: ProcessSource,
+    histories: Option<HistorySources>,
 }
+
+/// Where the processes' working folders come from (with problems about single processes).
+pub type ProcessSource = Box<dyn Fn() -> (ProcessDirs, Vec<Problem>)>;
 
 impl Detector {
     /// `extra_roots` are `--root` folders: scanned like the default roots, never candidates
@@ -55,7 +62,23 @@ impl Detector {
             clock,
             location,
             limits: protect::SearchLimits::default(),
+            processes: Box::new(inuse::process_dirs),
+            histories: None,
         }
+    }
+
+    /// The same detector, taking the processes' working folders from `processes` instead of
+    /// [`inuse::process_dirs`]. Asked at most once per scan or classification.
+    pub fn with_processes(mut self, processes: ProcessSource) -> Detector {
+        self.processes = processes;
+        self
+    }
+
+    /// The same detector, looking for authors in `histories` instead of
+    /// [`HistorySources::live`] of the home folder.
+    pub fn with_histories(mut self, histories: HistorySources) -> Detector {
+        self.histories = Some(histories);
+        self
     }
 
     /// The same detector, with the search inside each candidate (for repositories and links to
@@ -152,6 +175,9 @@ impl Detector {
         });
         protected.extend(ctx.guard.untouched(&ctx.touched.borrow()));
         for problem in ctx.finder.problems() {
+            ctx.problems.add(problem);
+        }
+        for problem in ctx.authors.problems() {
             ctx.problems.add(problem);
         }
         let mut groups: Vec<Group> = Vec::new();
@@ -279,6 +305,10 @@ impl Detector {
             problems.add(problem.clone());
         }
         let finder = WorktreeFinder::new(self.git.clone(), repo_paths);
+        let histories = self
+            .histories
+            .clone()
+            .unwrap_or_else(|| HistorySources::live(&home));
         Context {
             home_id: Identity::of(&home).ok(),
             home,
@@ -291,6 +321,8 @@ impl Detector {
             newest: RefCell::new(HashMap::new()),
             guard,
             touched: RefCell::new(HashSet::new()),
+            processes: OnceCell::new(),
+            authors: AuthorFinder::new(histories),
             problems,
         }
     }
@@ -299,6 +331,8 @@ impl Detector {
     /// about it: listed, or refused. Shared by `scan`, `classify` and `is_protected`.
     fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Found> {
         let mut item = self.classify_raw(ctx, path)?;
+        self.check_in_use(ctx, &mut item);
+        item.author = ctx.authors.author(&item);
         let verdict = protect::check_candidate(
             &ctx.guard,
             &self.limits,
@@ -318,6 +352,29 @@ impl Detector {
         } else {
             Found::Listed(item)
         })
+    }
+
+    /// Whether something is working in `item` (design rule 9), with git's locks read from the
+    /// item's real admin folder. When that folder can't be found the item is never idle.
+    fn check_in_use(&self, ctx: &Context, item: &mut Leftover) {
+        let dirs = ctx.processes.get_or_init(|| {
+            let (dirs, problems) = (self.processes)();
+            for problem in problems {
+                ctx.problems.add(problem);
+            }
+            dirs
+        });
+        let admin = git_admin(item);
+        let admin_path = admin.as_ref().ok().and_then(|a| a.as_deref());
+        let state = inuse::in_use(&item.path, dirs, self.clock.as_ref(), admin_path);
+        item.in_use = match (state, admin) {
+            (InUse::No, Err(why)) => InUse::Unknown { why },
+            (InUse::Unknown { why }, Err(admin)) => InUse::Unknown {
+                why: format!("{why}; {admin}"),
+            },
+            (state, _) => state,
+        };
+        item.problems.extend(inuse::unknown_problem(&item.in_use));
     }
 
     /// Port of Swift's `classifyItem`, for a path with links resolved. Every item gets its
@@ -412,6 +469,9 @@ pub(crate) struct Context {
     /// Which of the guard's paths a refused candidate was, was inside or held (through files R22
     /// leaves).
     touched: RefCell<HashSet<usize>>,
+    /// The processes' working folders, listed once, when the first item needs them.
+    processes: OnceCell<ProcessDirs>,
+    authors: AuthorFinder,
     problems: Problems,
 }
 
@@ -494,6 +554,34 @@ impl Candidates {
         if new {
             self.paths.push(path.to_path_buf());
         }
+    }
+}
+
+/// The folder where git keeps the item's index, for its `index.lock`: a linked worktree's admin
+/// entry `<common>/worktrees/<id>` (found from git's records), the git folder of build output's
+/// main checkout or of a task clone; `None` for items git doesn't manage. An error says why it
+/// can't be found.
+fn git_admin(item: &Leftover) -> Result<Option<PathBuf>, String> {
+    let git_dir = |checkout: &Path| {
+        let dot_git = checkout.join(".git");
+        paths::resolve(&dot_git).map(Some).map_err(|e| {
+            format!(
+                "git's folder {} could not be read ({e})",
+                paths::display(&dot_git)
+            )
+        })
+    };
+    match item.kind {
+        Kind::Worktree => match &item.project {
+            Some(repo) => worktrees::admin_folder(&item.path, repo).map(Some),
+            None => Err("its main checkout is unknown, so git's lock can't be checked".to_string()),
+        },
+        Kind::Regenerable => match &item.project {
+            Some(repo) => git_dir(repo),
+            None => Err("its main checkout is unknown, so git's lock can't be checked".to_string()),
+        },
+        Kind::TaskClone => git_dir(&item.path),
+        Kind::OrphanWorktree | Kind::TaskFolder => Ok(None),
     }
 }
 

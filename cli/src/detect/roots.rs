@@ -50,7 +50,7 @@ pub(super) fn is_standard_home_folder(name: &OsStr) -> bool {
 }
 
 /// `base` joined with a `/`-separated relative path, one component at a time.
-pub(super) fn join_rel(base: &Path, rel: &str) -> PathBuf {
+pub(crate) fn join_rel(base: &Path, rel: &str) -> PathBuf {
     rel.split('/')
         .fold(base.to_path_buf(), |p, part| p.join(part))
 }

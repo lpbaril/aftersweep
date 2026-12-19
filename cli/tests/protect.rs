@@ -6,9 +6,11 @@
 
 mod support;
 
+use aftersweep_core::authors::HistorySources;
 use aftersweep_core::clock::FixedClock;
 use aftersweep_core::detect::Detector;
 use aftersweep_core::git::Git;
+use aftersweep_core::inuse::ProcessDirs;
 use aftersweep_core::location::LocationEnv;
 use aftersweep_core::model::{Leftover, Protected, Scan, codes};
 use aftersweep_core::paths::{self, Visit};
@@ -20,7 +22,8 @@ use support::FakeHome;
 
 const DAY: u64 = 24 * 60 * 60;
 
-/// A detector whose clock is `days` days ahead, with no extra roots and no cloud folders.
+/// A detector whose clock is `days` days ahead, with no extra roots, no cloud folders, no process
+/// working anywhere and no agent history.
 fn detector(fake: &FakeHome, days: u64) -> Detector {
     let now = SystemTime::now() + Duration::from_secs(days * DAY);
     Detector::new(
@@ -30,6 +33,12 @@ fn detector(fake: &FakeHome, days: u64) -> Detector {
         Box::new(FixedClock(now)),
         LocationEnv::new(Vec::new(), false, &fake.home()),
     )
+    .with_processes(Box::new(|| (ProcessDirs::Known(Vec::new()), Vec::new())))
+    .with_histories(HistorySources::new(
+        Vec::new(),
+        fake.root().join("no-claude-history"),
+        None,
+    ))
 }
 
 fn write(path: &Path, text: &str) {

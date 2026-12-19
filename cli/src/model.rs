@@ -4,7 +4,7 @@
 use crate::location::Location;
 use crate::paths;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// What kind of leftover an item is.
@@ -112,6 +112,16 @@ pub mod codes {
     /// or a clone's worktree records couldn't be examined, or files of its main checkout couldn't
     /// be read. The item needs a person: it stays listed in its group (Ruling R19b).
     pub const CANNOT_CHECK: &str = "cannot_check";
+    /// Whether something is working in the item could not be established (design rule 9): the
+    /// process list, git's records, a change time or (Windows) the Restart Manager could not
+    /// answer. The text says which. The item is never read as idle.
+    pub const IN_USE_UNKNOWN: &str = "in_use_unknown";
+    /// Scan-level: a process's working folder could not be read (Linux `/proc/<pid>/cwd`); the
+    /// text names the pid. Processes that ended during the listing are not reported.
+    pub const PROCESS_UNREADABLE: &str = "process_unreadable";
+    /// Scan-level: an agent history file or folder could not be read, so an item's author may be
+    /// missing.
+    pub const HISTORY_UNREADABLE: &str = "history_unreadable";
 }
 
 impl Problem {
@@ -121,6 +131,20 @@ impl Problem {
             text: text.into(),
         }
     }
+}
+
+/// Who made an item, going by the agents' histories (design rule 12). Informational only: it is
+/// never a safety fact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Author {
+    pub agent: AgentTag,
+    /// "Codex", "Claude Code" or "bb".
+    pub agent_name: String,
+    /// The conversation, when one was found; always valid for its agent (design rule 11).
+    pub conversation_id: Option<String>,
+    /// True when a conversation mentioning the item was found; false when the author is only
+    /// inferred from a marker (a path, branch or marker file).
+    pub matched: bool,
 }
 
 /// Whether something is working in an item now. `Unknown` is never read as `No`.
@@ -175,6 +199,8 @@ pub struct Leftover {
     pub has_stash: Option<bool>,
     pub in_use: InUse,
     pub markers: Vec<AgentTag>,
+    /// Who made it, when that could be found (no problem when it couldn't: see [`Author`]).
+    pub author: Option<Author>,
     pub location: Location,
     pub problems: Vec<Problem>,
 }
@@ -222,6 +248,33 @@ pub struct Scan {
 }
 
 impl Leftover {
+    /// An item at `path` with nothing known yet: every fact unknown, `in_use` not checked.
+    pub fn new(path: &Path, kind: Kind) -> Leftover {
+        Leftover {
+            path: path.to_path_buf(),
+            kind,
+            project: None,
+            size: None,
+            modified: None,
+            branch: None,
+            head: None,
+            detached: false,
+            unpushed: None,
+            dirty: None,
+            ignored_other: None,
+            has_stash: None,
+            in_use: InUse::Unknown {
+                why: "not checked yet".to_string(),
+            },
+            markers: Vec::new(),
+            author: None,
+            location: Location::Unknown {
+                reason: "not classified yet".to_string(),
+            },
+            problems: Vec::new(),
+        }
+    }
+
     /// True when `problems` has one with this code.
     pub fn has_problem(&self, code: &str) -> bool {
         self.problems.iter().any(|p| p.code == code)

@@ -335,82 +335,94 @@ impl Git {
             .args(args)
             .current_dir(dir)
             .env_clear()
-            .envs(self.environment())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        ProcessTree::prepare(&mut command);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let why = format!("could not start {}: {e}", self.executable.display());
-                return GitOutput::refused(&why);
-            }
-        };
-        let tree = ProcessTree::attach(&child);
-        let out = Drain::start(child.stdout.take());
-        let err = Drain::start(child.stderr.take());
-        let deadline = Instant::now() + self.timeout;
-        // git is not reaped until the end, so while it is a zombie its pid and process group id
-        // stay taken and killing the group can't reach an unrelated process.
-        let drained = match wait_until(&mut child, deadline) {
-            Waited::Exited => {
-                // It exited, but a process it started may still hold the pipes open: that counts
-                // as a timeout too.
-                let pipes = deadline.max(Instant::now() + Duration::from_secs(1));
-                let drained = out.wait_until(pipes) && err.wait_until(pipes);
-                if !drained {
-                    tree.kill(&mut child);
-                }
-                drained
-            }
-            Waited::Running => {
+            .envs(self.environment());
+        run_bounded(command, self.timeout, "git")
+    }
+}
+
+/// Runs `command` with no input and both outputs read, for at most `timeout`. After the timeout the
+/// program and everything it started are killed and the result is failed and `timed_out`, never an
+/// empty answer; so is a run whose pipes a process it started keeps open. `name` is the program's
+/// name in the messages added to `err`. Used for git and for the other programs the scan asks
+/// (`lsof`, `bb`).
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration, name: &str) -> GitOutput {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    ProcessTree::prepare(&mut command);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let program = Path::new(command.get_program()).display().to_string();
+            return GitOutput::refused(&format!("could not start {program}: {e}"));
+        }
+    };
+    let tree = ProcessTree::attach(&child);
+    let out = Drain::start(child.stdout.take());
+    let err = Drain::start(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    // The program is not reaped until the end, so while it is a zombie its pid and process group
+    // id stay taken and killing the group can't reach an unrelated process.
+    let drained = match wait_until(&mut child, deadline) {
+        Waited::Exited => {
+            // It exited, but a process it started may still hold the pipes open: that counts
+            // as a timeout too.
+            let pipes = deadline.max(Instant::now() + Duration::from_secs(1));
+            let drained = out.wait_until(pipes) && err.wait_until(pipes);
+            if !drained {
                 tree.kill(&mut child);
-                let _ = wait_until(&mut child, Instant::now() + Duration::from_secs(5));
-                let pipes = Instant::now() + Duration::from_secs(1);
-                out.wait_until(pipes);
-                err.wait_until(pipes);
-                false
             }
-            Waited::Unknown => {
-                // Can't tell whether git was reaped: kill only git, never its group.
-                let _ = child.kill();
-                let pipes = Instant::now() + Duration::from_secs(1);
-                out.wait_until(pipes);
-                err.wait_until(pipes);
-                false
-            }
-        };
-        // Reap it now, unless it is still running (it can't be waited for without blocking).
-        let reaped = match wait_until(&mut child, Instant::now()) {
-            Waited::Exited => child.wait().ok(),
-            Waited::Running | Waited::Unknown => None,
-        };
-        let exited = if drained { reaped } else { None };
-        let mut result = GitOutput {
-            status: exited.and_then(|s| s.code()),
-            out: out.collected(),
-            err: String::from_utf8_lossy(&err.collected()).into_owned(),
-            timed_out: !drained,
-        };
-        match exited {
-            None if drained => result.err.push_str("git's exit status could not be read\n"),
-            None => {
-                let secs = self.timeout.as_secs_f64();
+            drained
+        }
+        Waited::Running => {
+            tree.kill(&mut child);
+            let _ = wait_until(&mut child, Instant::now() + Duration::from_secs(5));
+            let pipes = Instant::now() + Duration::from_secs(1);
+            out.wait_until(pipes);
+            err.wait_until(pipes);
+            false
+        }
+        Waited::Unknown => {
+            // Can't tell whether it was reaped: kill only the program, never its group.
+            let _ = child.kill();
+            let pipes = Instant::now() + Duration::from_secs(1);
+            out.wait_until(pipes);
+            err.wait_until(pipes);
+            false
+        }
+    };
+    // Reap it now, unless it is still running (it can't be waited for without blocking).
+    let reaped = match wait_until(&mut child, Instant::now()) {
+        Waited::Exited => child.wait().ok(),
+        Waited::Running | Waited::Unknown => None,
+    };
+    let exited = if drained { reaped } else { None };
+    let mut result = GitOutput {
+        status: exited.and_then(|s| s.code()),
+        out: out.collected(),
+        err: String::from_utf8_lossy(&err.collected()).into_owned(),
+        timed_out: !drained,
+    };
+    match exited {
+        None if drained => result
+            .err
+            .push_str(&format!("{name}'s exit status could not be read\n")),
+        None => {
+            let secs = timeout.as_secs_f64();
+            result
+                .err
+                .push_str(&format!("{name} timed out after {secs} s\n"));
+        }
+        Some(status) => {
+            if let Some(signal) = killed_by(status) {
                 result
                     .err
-                    .push_str(&format!("git timed out after {secs} s\n"));
-            }
-            Some(status) => {
-                if let Some(signal) = killed_by(status) {
-                    result
-                        .err
-                        .push_str(&format!("git was killed by signal {signal}\n"));
-                }
+                    .push_str(&format!("{name} was killed by signal {signal}\n"));
             }
         }
-        result
     }
+    result
 }
 
 /// The global options at the start of `args` (`-C`, `--git-dir`, `-c` and the like, with their

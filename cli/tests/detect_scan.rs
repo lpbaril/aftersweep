@@ -7,10 +7,12 @@
 
 mod support;
 
+use aftersweep_core::authors::HistorySources;
 use aftersweep_core::clock::FixedClock;
 use aftersweep_core::detect::Detector;
 use aftersweep_core::detect::tasks::matches_task_name;
 use aftersweep_core::git::Git;
+use aftersweep_core::inuse::ProcessDirs;
 use aftersweep_core::location::{CloudRoot, Location, LocationEnv};
 use aftersweep_core::model::{AgentTag, Kind, Leftover, Scan, codes};
 use aftersweep_core::paths::{self, same_path};
@@ -25,7 +27,8 @@ fn git() -> Git {
     Git::find().expect("find git")
 }
 
-/// A detector whose clock is `days` days ahead, with no extra roots and no cloud folders.
+/// A detector whose clock is `days` days ahead, with no extra roots, no cloud folders, no process
+/// working anywhere and no agent history.
 fn detector(fake: &FakeHome, days: u64) -> Detector {
     detector_with(fake, days, Vec::new(), Vec::new())
 }
@@ -55,6 +58,12 @@ fn detector_full(
         Box::new(FixedClock(now)),
         location,
     )
+    .with_processes(Box::new(|| (ProcessDirs::Known(Vec::new()), Vec::new())))
+    .with_histories(HistorySources::new(
+        Vec::new(),
+        fake.root().join("no-claude-history"),
+        None,
+    ))
 }
 
 fn items(scan: &Scan) -> Vec<&Leftover> {
