@@ -31,6 +31,27 @@ pub const NESTED_SEARCH_DEPTH: usize = 64;
 /// Far above Swift's largest walk limit (5,000 Markdown files), so that ordinary build output
 /// (a large `node_modules` holds a few hundred thousand entries) is searched to the end.
 pub const NESTED_SEARCH_ENTRIES: usize = 2_000_000;
+/// How many links in a row are followed to where a link to nothing points (as the systems' own
+/// limits, about 40). A longer chain can't be told: `cannot_check`.
+pub const MAX_LINK_HOPS: usize = 40;
+
+/// How far the search inside a candidate goes before it stops with `cannot_check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    /// Entries looked at ([`NESTED_SEARCH_ENTRIES`]).
+    pub entries: usize,
+    /// Links in a row followed for a link to nothing ([`MAX_LINK_HOPS`]).
+    pub link_hops: usize,
+}
+
+impl Default for SearchLimits {
+    fn default() -> SearchLimits {
+        SearchLimits {
+            entries: NESTED_SEARCH_ENTRIES,
+            link_hops: MAX_LINK_HOPS,
+        }
+    }
+}
 /// The longest quoted path looked for (characters) before its quote counts as not closed.
 const MAX_QUOTED: usize = 4096;
 
@@ -823,14 +844,13 @@ const REFUSING: [&str; 4] = [
 
 /// Checks a classified candidate against design rule 6 and adds a problem for each reason it is
 /// refused: data a project's files name (`protected_data`), a repository below its top, in build
-/// output too (`nested_repository`; the search inside looks at `max_entries` entries at most), a
-/// `.gitmodules` or gitlink in a worktree or clone
-/// (`submodule`), a clone whose git folder serves worktrees outside it (`serves_worktrees`). Each
+/// output too (`nested_repository`; the search inside goes as far as `limits`), a `.gitmodules`
+/// or gitlink in a worktree or clone (`submodule`), a clone whose git folder serves worktrees outside it (`serves_worktrees`). Each
 /// check that can't finish adds `cannot_check`, which doesn't refuse. `gate` says whether git may
 /// be asked; when it may not, the gitlink check is not run and that is a `cannot_check`.
 pub(crate) fn check_candidate(
     guard: &ProjectDataGuard,
-    max_entries: usize,
+    limits: &SearchLimits,
     git: &Git,
     gate: Result<(), Problem>,
     item: &mut Leftover,
@@ -862,7 +882,7 @@ pub(crate) fn check_candidate(
         ));
         verdict.named_in.extend(matched.named_in);
     }
-    search_inside(guard, max_entries, item, &mut verdict);
+    search_inside(guard, limits, item, &mut verdict);
     if matches!(item.kind, Kind::Worktree | Kind::TaskClone) {
         submodules(git, gate, item);
     }
@@ -906,7 +926,7 @@ fn cannot_check(item: &mut Leftover, text: String) {
 /// `cannot_check`: nothing is left out silently.
 fn search_inside(
     guard: &ProjectDataGuard,
-    max_entries: usize,
+    limits: &SearchLimits,
     item: &mut Leftover,
     verdict: &mut Verdict,
 ) {
@@ -933,8 +953,15 @@ fn search_inside(
             Visit::Walk
         }
     };
-    let search = paths::search_tree(&item.path, NESTED_SEARCH_DEPTH, max_entries, &visit);
-    let own = item.path.join(".git");
+    let search = paths::search_tree(&item.path, NESTED_SEARCH_DEPTH, limits.entries, &visit);
+    // The item's own `.git`, in any case, as the walk matched it.
+    let is_own_git = |folder: &Path| {
+        own_git
+            && folder.parent() == Some(item.path.as_path())
+            && folder
+                .file_name()
+                .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
+    };
     let repositories: Vec<&Path> = search
         .found
         .iter()
@@ -944,7 +971,7 @@ fn search_inside(
             if name.eq_ignore_ascii_case(b".git") {
                 Some(holder)
             } else {
-                (holder != own && is_bare_repository(holder)).then_some(holder)
+                (!is_own_git(holder) && is_bare_repository(holder)).then_some(holder)
             }
         })
         .collect();
@@ -994,8 +1021,9 @@ fn search_inside(
         cannot_check(
             item,
             format!(
-                "the search for repositories and protected data inside it stopped after \
-                 {NESTED_SEARCH_ENTRIES} entries"
+                "the search for repositories and protected data inside it stopped after {} \
+                 entries",
+                limits.entries
             ),
         );
     }
@@ -1018,7 +1046,7 @@ fn search_inside(
     let mut via: Vec<&PathBuf> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
     for link in &search.links {
-        let targets = match link_targets(link) {
+        let targets = match link_targets(link, limits.link_hops) {
             Ok(targets) => targets,
             Err(why) => {
                 unresolved.push(format!("{} ({why})", paths::display(link)));
@@ -1059,14 +1087,11 @@ fn search_inside(
     }
 }
 
-/// How many links in a row are followed to where a link to nothing points (as the systems' own
-/// limits, about 40).
-pub const MAX_LINK_HOPS: usize = 40;
-
 /// Where `link` leads: its target with every link resolved, or, for a link to nothing, each place
-/// the chain of links points to in turn (up to [`MAX_LINK_HOPS`]), the last one missing. An error
-/// says why that couldn't be told.
-fn link_targets(link: &Path) -> Result<Vec<PathBuf>, String> {
+/// the chain of links points to in turn, the last one missing. A link anywhere on the way counts,
+/// not only the last name (`~/hop/takes` with `~/hop` a link to nothing). At most `max_hops` links
+/// are followed. An error says why it couldn't be told.
+fn link_targets(link: &Path, max_hops: usize) -> Result<Vec<PathBuf>, String> {
     match paths::resolve(link) {
         Ok(target) => return Ok(vec![target]),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1074,28 +1099,56 @@ fn link_targets(link: &Path) -> Result<Vec<PathBuf>, String> {
     }
     // A link to nothing: where it points may still be named (data not there yet).
     let mut targets = Vec::new();
-    let mut at = link.to_path_buf();
-    for _ in 0..MAX_LINK_HOPS {
+    let mut current = link.to_path_buf();
+    let mut hops = 0;
+    loop {
+        let Some((at, rest)) = first_link(&current)? else {
+            // A name on the way is missing before any link: the end of the chain.
+            return Ok(targets);
+        };
+        if hops == max_hops {
+            return Err(format!("more than {max_hops} links in a row"));
+        }
+        hops += 1;
         let to = fs::read_link(&at).map_err(|e| e.to_string())?;
-        let next = without_dots(&at.parent().unwrap_or(&at).join(to));
+        let mut next = without_dots(&at.parent().unwrap_or(&at).join(to));
+        if !rest.as_os_str().is_empty() {
+            // (Pushing nothing would add a trailing separator.)
+            next.push(rest);
+        }
         targets.push(next.clone());
         match paths::resolve(&next) {
             Ok(real) => {
                 targets.push(real);
                 return Ok(targets);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        }
-        match paths::is_link_or_reparse(&next) {
-            Ok(true) => at = next,
-            // Missing (or a folder above it is): the end of the chain.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(targets),
-            Ok(false) => return Ok(targets),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => current = next,
             Err(e) => return Err(e.to_string()),
         }
     }
-    Err(format!("more than {MAX_LINK_HOPS} links in a row"))
+}
+
+/// The first link on the way to `path` (from the top) and the names after it; `None` when a name
+/// on the way is missing before any link.
+fn first_link(path: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let components: Vec<Component> = path.components().collect();
+    let mut prefix = PathBuf::new();
+    for (n, component) in components.iter().enumerate() {
+        prefix.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match paths::is_link_or_reparse(&prefix) {
+            Ok(true) => {
+                let rest = components[n + 1..].iter().map(|c| c.as_os_str()).collect();
+                return Ok(Some((prefix, rest)));
+            }
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(None)
 }
 
 /// git's own test for a repository folder: `HEAD`, `objects/` and `refs/` (not through links).

@@ -35,7 +35,7 @@ pub struct Detector {
     git: Git,
     clock: Box<dyn Clock>,
     location: LocationEnv,
-    search_entries: usize,
+    limits: protect::SearchLimits,
 }
 
 impl Detector {
@@ -54,7 +54,7 @@ impl Detector {
             git,
             clock,
             location,
-            search_entries: protect::NESTED_SEARCH_ENTRIES,
+            limits: protect::SearchLimits::default(),
         }
     }
 
@@ -63,7 +63,15 @@ impl Detector {
     /// [`NESTED_SEARCH_ENTRIES`](protect::NESTED_SEARCH_ENTRIES); an item it stops in gets
     /// `cannot_check`.
     pub fn with_search_entries(mut self, entries: usize) -> Detector {
-        self.search_entries = entries;
+        self.limits.entries = entries;
+        self
+    }
+
+    /// The same detector, following at most `hops` links in a row for a link to nothing inside a
+    /// candidate instead of [`MAX_LINK_HOPS`](protect::MAX_LINK_HOPS); a longer chain gives
+    /// `cannot_check`.
+    pub fn with_link_hops(mut self, hops: usize) -> Detector {
+        self.limits.link_hops = hops;
         self
     }
 
@@ -293,7 +301,7 @@ impl Detector {
         let mut item = self.classify_raw(ctx, path)?;
         let verdict = protect::check_candidate(
             &ctx.guard,
-            self.search_entries,
+            &self.limits,
             &self.git,
             ctx.finder.gate(),
             &mut item,

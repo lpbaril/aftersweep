@@ -1084,7 +1084,10 @@ fn chain_of_links_to_missing_named_data_is_followed() {
     std::os::unix::fs::symlink(h.join("hop2"), h.join("hop1")).unwrap();
     let task = dir(&h.join("tkt155-w20261208-d25"));
     std::os::unix::fs::symlink(h.join("hop1"), task.join("data")).unwrap();
-    // Longer than the bound: can't be told.
+    // Longer than the systems' own limit (32 on macOS, 40 on Linux): resolving it fails with
+    // "too many levels of symbolic links" before `MAX_LINK_HOPS` is reached, and that is what
+    // makes it `cannot_check` here. The loop's own bound is tested in
+    // `link_hop_limit_makes_the_item_cannot_check`.
     let long = dir(&h.join("tkt156-w20261208-d25"));
     fs::write(long.join("notes.txt"), "notes\n").unwrap();
     let hops = aftersweep_core::protect::MAX_LINK_HOPS + 1;
@@ -1105,7 +1108,13 @@ fn chain_of_links_to_missing_named_data_is_followed() {
     let refused = found.refused.as_ref().unwrap();
     assert!(refused.has_problem(codes::PROTECTED_DATA), "{refused:#?}");
     let kept = item(&scan, &long);
-    assert!(kept.has_problem(codes::CANNOT_CHECK), "{kept:#?}");
+    assert!(
+        kept.problems
+            .iter()
+            .any(|p| p.code == codes::CANNOT_CHECK
+                && p.text.to_lowercase().contains("symbolic links")),
+        "{kept:#?}"
+    );
 }
 
 #[test]
@@ -1123,9 +1132,87 @@ fn entry_limit_makes_the_item_cannot_check() {
         found
             .problems
             .iter()
-            .any(|p| p.code == codes::CANNOT_CHECK && p.text.contains("entries")),
+            .any(|p| p.code == codes::CANNOT_CHECK && p.text.contains("after 3 entries")),
         "{found:#?}"
     );
     let unlimited = detector(&fake, 8).scan();
     assert!(!item(&unlimited, &task).has_problem(codes::CANNOT_CHECK));
+}
+
+// MARK: Fix round 3
+
+#[cfg(unix)]
+#[test]
+fn link_through_a_dangling_link_above_its_target_is_followed() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    write(&repo.join("AGENTS.md"), "Takes go to ~/recordings/takes\n");
+    let h = home(&fake);
+    // `~/hop` leads to `~/recordings`, which isn't there yet.
+    std::os::unix::fs::symlink(h.join("recordings"), h.join("hop")).unwrap();
+    let task = dir(&h.join("tkt155-w20261208-d25"));
+    std::os::unix::fs::symlink(h.join("hop/takes"), task.join("data")).unwrap();
+    let d = detector(&fake, 8);
+    let scan = d.scan();
+    assert!(!listed(&scan).contains(&real(&task)), "{scan:#?}");
+    let found = entry(&scan, &task);
+    assert_eq!(found.named, vec![h.join("recordings/takes")]);
+    let refused = found.refused.as_ref().unwrap();
+    assert!(refused.has_problem(codes::PROTECTED_DATA), "{refused:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn link_hop_limit_makes_the_item_cannot_check() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    write(&repo.join("AGENTS.md"), "Takes go to ~/recordings/takes\n");
+    let h = home(&fake);
+    // x -> l1 -> l2 -> l3 -> l4 -> l5 -> ~/nowhere: six links, well within the systems' limit.
+    for n in 1..=5 {
+        let to = if n == 5 {
+            h.join("nowhere")
+        } else {
+            h.join(format!("l{}", n + 1))
+        };
+        std::os::unix::fs::symlink(to, h.join(format!("l{n}"))).unwrap();
+    }
+    let task = dir(&h.join("tkt155-w20261208-d25"));
+    fs::write(task.join("notes.txt"), "notes\n").unwrap();
+    std::os::unix::fs::symlink(h.join("l1"), task.join("x")).unwrap();
+
+    let limited = detector(&fake, 8).with_link_hops(3).scan();
+    let found = item(&limited, &task);
+    assert!(
+        found.problems.iter().any(|p| p.code == codes::CANNOT_CHECK
+            && p.text.contains("more than 3 links in a row")),
+        "{found:#?}"
+    );
+    let unlimited = detector(&fake, 8).scan();
+    assert!(!item(&unlimited, &task).has_problem(codes::CANNOT_CHECK));
+}
+
+/// On a volume that ignores case, a clone's own `.git` must not count as a bare repository inside
+/// it whatever its case; the walk matches `.git` in any case, so the exclusion does too.
+#[test]
+fn own_git_folder_in_another_case_is_not_a_nested_repository() {
+    let fake = FakeHome::new();
+    let clone = fake.repo("tkt262-w20261208-d25-checkout");
+    let upper = clone.join(".GIT");
+    if !upper.exists() {
+        eprintln!("skipped: this volume is case-sensitive");
+        return;
+    }
+    let renamed = clone.join(".tmp-git");
+    fs::rename(clone.join(".git"), &renamed).unwrap();
+    fs::rename(&renamed, &upper).unwrap();
+    let scan = detector(&fake, 8).scan();
+    let found = scan
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .chain(scan.protected.iter().filter_map(|p| p.refused.as_ref()))
+        .find(|i| i.path == real(&clone))
+        .unwrap_or_else(|| panic!("{scan:#?}"));
+    assert!(!found.has_problem(codes::NESTED_REPOSITORY), "{found:#?}");
 }
