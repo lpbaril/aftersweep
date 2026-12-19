@@ -113,10 +113,18 @@ When a check can't run, the item is marked "unknown", never idle.
 
 ## Requirements and privacy
 
-- **git 2.40 or later** for full checks. With an older git, git isn't asked at all: items carry the
-  problem `git_too_old` and what git would have told stays unknown. On Windows, install
-  [Git for Windows](https://git-scm.com/download/win).
+- **git** must be installed: without it `aftersweep` stops with exit code `1`. On Windows, install
+  [Git for Windows](https://git-scm.com/download/win). Full checks need **git 2.40 or later**; with
+  an older git, git isn't asked at all: items carry the problem `git_too_old` and what git would
+  have told stays unknown.
 - `aftersweep` sends nothing anywhere: `scan` and `conversation` make no network connections, and
   git is never asked to fetch. Git runs with hooks, filters and similar repository settings
   switched off, so no program a repository controls is started.
 - It never asks for administrator rights.
+
+## Making a release (maintainers)
+
+Push a tag `cli-v<major>.<minor>.<patch>` matching `version` in `Cargo.toml`. The
+[CLI release workflow](../.github/workflows/cli-release.yml) builds and attests the files and creates a
+draft. Publish it with `gh release edit cli-v<version> --draft=false --latest=false`; in the
+browser, untick "Set as the latest release", since the latest release must stay the Mac app's.
