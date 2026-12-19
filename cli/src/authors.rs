@@ -70,7 +70,7 @@ impl HistorySources {
     }
 
     /// The standard locations under `home`, and nothing else. Only lists file names (nothing is
-    /// read here): `~/.codex/state_*.sqlite`, `~/.codex/thread_history_*.sqlite`, everything in
+    /// read here): `~/.codex/state_*.sqlite`, `~/.codex/thread_history_*.sqlite`, the files directly in
     /// `~/.codex/archived_sessions` (compressed `.jsonl.zst` files a byte search can't see into:
     /// they won't match), `~/.claude/projects`, and bb's search when `~/.local/bin/bb` is an
     /// executable file.
@@ -85,10 +85,13 @@ impl HistorySources {
                     && (name.starts_with(b"state_") || name.starts_with(b"thread_history_"))
             });
         let mut codex_files: Vec<PathBuf> = top.collect();
-        codex_files.extend(sorted_entries(
-            &codex.join("archived_sessions"),
-            &mut problems,
-        ));
+        // Only the files directly in it, as Swift (which can't read a folder as a file): folders
+        // there are skipped without a problem.
+        codex_files.extend(
+            sorted_entries(&codex.join("archived_sessions"), &mut problems)
+                .into_iter()
+                .filter(|p| !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())),
+        );
         let bb = home.join(".local").join("bin").join(bb_program_name());
         let bb_search: Option<BbSearch> = is_executable(&bb)
             .then(|| Arc::new(move |text: &str| run_bb_search(&bb, text)) as BbSearch);
@@ -257,54 +260,66 @@ impl AuthorFinder {
     }
 
     fn codex_id_for(&self, file: &File, needle: &[u8]) -> io::Result<Option<String>> {
-        let mut from = 0;
-        while let Some(hit) = self.first_match(file, needle, from, true)? {
-            from = hit + 1;
+        let mut id = None;
+        self.each_match(file, needle, true, |hit| {
             if signature_near(file, hit, needle.len() as u64)? {
-                continue;
+                return Ok(false);
             }
-            if let Some(id) = nearest_uuid(file, hit, needle.len() as u64)? {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+            id = nearest_uuid(file, hit, needle.len() as u64)?;
+            Ok(id.is_some())
+        })?;
+        Ok(id)
     }
 
-    /// Offset of the first occurrence of `needle` at or after `start`, reading `chunk_size` bytes
-    /// at a time (overlapping by the needle's length) and never past `max_bytes_per_file` (but
-    /// for the one byte after a match). With
-    /// `whole_path`, a match must not run on into more path characters ("/a/b" vs "/a/bc").
-    fn first_match(
+    /// Offset of the first occurrence of `needle` (see [`each_match`](AuthorFinder::each_match)).
+    fn first_match(&self, file: &File, needle: &[u8], whole_path: bool) -> io::Result<Option<u64>> {
+        self.each_match(file, needle, whole_path, |_| Ok(true))
+    }
+
+    /// Calls `found` with the offset of each occurrence of `needle` in order, until it returns
+    /// true; returns that offset. Reads `chunk_size` bytes at a time (plus the needle's length less
+    /// one, so a match starting in the chunk is whole in the read), every match in a read before
+    /// the next, and never past `max_bytes_per_file` (but for the one byte after a match). With
+    /// `whole_path`, a match must not run on into more path characters ("/a/b" vs "/a/bc"): only
+    /// that next byte is checked, as Swift.
+    fn each_match(
         &self,
         file: &File,
         needle: &[u8],
-        start: u64,
         whole_path: bool,
+        mut found: impl FnMut(u64) -> io::Result<bool>,
     ) -> io::Result<Option<u64>> {
         let limit = self.max_bytes_per_file;
         let step = self.chunk_size as u64;
-        let mut offset = start;
-        // Each read is one chunk plus the needle's length less one, so a match that starts in the
-        // chunk is whole in the read whatever the chunk size.
+        let mut offset = 0;
         while offset < limit {
             let want = (step + needle.len() as u64 - 1).min(limit - offset) as usize;
             let chunk = read_at(file, offset, want)?;
             if chunk.len() < needle.len() {
                 return Ok(None);
             }
+            // A match starting in the overlap is the next read's, unless there is none.
+            let last = chunk.len() < want || offset + step >= limit;
             let mut from = 0;
             while let Some(i) = find(&chunk[from..], needle).map(|i| i + from) {
+                if !last && i as u64 >= step {
+                    break;
+                }
+                from = i + 1;
                 let end = i + needle.len();
                 let next = match chunk.get(end) {
                     Some(b) => Some(*b),
                     None => read_at(file, offset + end as u64, 1)?.first().copied(),
                 };
-                if !whole_path || !next.is_some_and(is_path_char) {
-                    return Ok(Some(offset + i as u64));
+                if whole_path && next.is_some_and(is_path_char) {
+                    continue;
                 }
-                from = i + 1;
+                let at = offset + i as u64;
+                if found(at)? {
+                    return Ok(Some(at));
+                }
             }
-            if chunk.len() < want {
+            if last {
                 return Ok(None);
             }
             offset += step;
@@ -315,8 +330,9 @@ impl AuthorFinder {
     // Claude Code
 
     /// The newest session file (by modification time, then name) that mentions the path in any
-    /// spelling, holds no brief signature and is named with a valid id; its name is the id.
-    /// Sessions in the project folders named after the item or its main checkout are tried first.
+    /// spelling, holds no brief signature and is named with a valid id; its name is the id. The
+    /// project folders named after the item or its main checkout are searched first, as Swift;
+    /// when they give nothing (or there are none), the other folders are.
     fn claude_session(&self, item: &Leftover, needles: &[Vec<u8>]) -> Option<String> {
         let root = &self.sources.claude_projects;
         let entries = match fs::read_dir(root) {
@@ -329,20 +345,18 @@ impl AuthorFinder {
         };
         let mut folders = Vec::new();
         for entry in entries {
-            match entry {
-                Ok(entry) => {
-                    if fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
-                        folders.push(entry.path());
-                    }
-                }
+            let entry = match entry {
+                Ok(entry) => entry,
                 Err(e) => {
                     self.problem(root, &e);
                     break;
                 }
+            };
+            match fs::symlink_metadata(entry.path()) {
+                Ok(meta) if meta.is_dir() => folders.push(entry.path()),
+                Ok(_) => {}
+                Err(e) => self.problem(&entry.path(), &e),
             }
-        }
-        if folders.is_empty() {
-            return None;
         }
         folders.sort_by(|a, b| name_bytes(a).cmp(name_bytes(b)));
         let encoded: HashSet<String> = [Some(item.path.as_path()), item.project.as_deref()]
@@ -353,20 +367,19 @@ impl AuthorFinder {
                 [encode(&text, "/ \\:"), encode(&text, "/ .\\:")]
             })
             .collect();
-        let matching: Vec<&PathBuf> = folders
+        let (matching, others): (Vec<PathBuf>, Vec<PathBuf>) = folders.into_iter().partition(|f| {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            encoded.iter().any(|e| name.contains(e.as_str()))
+        });
+        [matching, others]
             .iter()
-            .filter(|f| {
-                let name = f.file_name().unwrap_or_default().to_string_lossy();
-                encoded.iter().any(|e| name.contains(e.as_str()))
-            })
-            .collect();
-        let searched: Vec<&PathBuf> = if matching.is_empty() {
-            folders.iter().collect()
-        } else {
-            matching
-        };
+            .find_map(|group| self.newest_session(group, needles))
+    }
+
+    /// [`claude_session`](AuthorFinder::claude_session) among the sessions in `folders`.
+    fn newest_session(&self, folders: &[PathBuf], needles: &[Vec<u8>]) -> Option<String> {
         let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for folder in searched {
+        for folder in folders {
             let entries = match fs::read_dir(folder) {
                 Ok(entries) => entries,
                 Err(e) => {
@@ -417,7 +430,7 @@ impl AuthorFinder {
     fn is_session_of(&self, file: &File, needles: &[Vec<u8>]) -> io::Result<bool> {
         let mut mentioned = false;
         for needle in needles {
-            if self.first_match(file, needle, 0, true)?.is_some() {
+            if self.first_match(file, needle, true)?.is_some() {
                 mentioned = true;
                 break;
             }
@@ -427,7 +440,7 @@ impl AuthorFinder {
         }
         for signature in BRIEF_SIGNATURES {
             if self
-                .first_match(file, signature.as_bytes(), 0, false)?
+                .first_match(file, signature.as_bytes(), false)?
                 .is_some()
             {
                 return Ok(false);

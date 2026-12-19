@@ -13,6 +13,7 @@ use crate::detect::roots::join_rel;
 use crate::git::run_bounded;
 use crate::model::{InUse, Problem, codes};
 use crate::paths::{self, Identity};
+use crate::protect::NESTED_SEARCH_ENTRIES;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,8 +39,18 @@ pub const MAX_OPEN_FILE_CHECKS: usize = 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessDirs {
     Known(Vec<PathBuf>),
+    /// Listed, but some folders' names couldn't be read back from `lsof`'s text (shown escaped):
+    /// an item none of `dirs` is in may still have one of these processes in it.
+    Partial {
+        dirs: Vec<PathBuf>,
+        unreadable: Vec<String>,
+    },
     Unknown(String),
 }
+
+/// At most this many readings of one `lsof` name are tried (each `^` that may stand for a control
+/// character doubles them); a name with more can't be read back.
+const MAX_LSOF_READINGS: usize = 64;
 
 /// The working folders of this user's processes on this system, plus scan-level problems for
 /// single processes that couldn't be read (Linux). macOS: `lsof`; Linux: `/proc/<pid>/cwd` of the
@@ -69,12 +80,14 @@ pub fn process_dirs() -> (ProcessDirs, Vec<Problem>) {
     }
 }
 
-/// `lsof -a -d cwd -Fn` (as Swift): the `n` lines are the working folders. Unknown when it
-/// couldn't start, failed, took longer than `timeout` (then it is killed with everything it
-/// started) or listed nothing (lsof itself has a working folder, so none means it didn't work).
+/// `lsof -a -d cwd -Fn` (as Swift, with `LC_ALL=C`): the `n` lines are the working folders, with
+/// lsof's escapes read back (`lsof_readings`). Unknown when it couldn't start, failed, took
+/// longer than `timeout` (then it is killed with everything it started) or listed nothing (lsof
+/// itself has a working folder, so none means it didn't work). A name that can't be read back
+/// makes the result [`ProcessDirs::Partial`].
 pub fn lsof_dirs(lsof: &Path, timeout: Duration) -> ProcessDirs {
     let mut command = Command::new(lsof);
-    command.args(["-a", "-d", "cwd", "-Fn"]);
+    command.args(["-a", "-d", "cwd", "-Fn"]).env("LC_ALL", "C");
     let out = run_bounded(command, timeout, "lsof");
     if !out.ok() {
         let why = out.err.lines().last().unwrap_or("").trim().to_string();
@@ -85,19 +98,87 @@ pub fn lsof_dirs(lsof: &Path, timeout: Duration) -> ProcessDirs {
         };
         return ProcessDirs::Unknown(format!("lsof failed: {why}"));
     }
-    let mut dirs: Vec<PathBuf> = out
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    for name in out
         .out
         .split(|b| *b == b'\n')
         .filter_map(|line| line.strip_prefix(b"n"))
-        .filter(|path| !path.is_empty())
-        .map(path_from_bytes)
-        .collect();
-    if dirs.is_empty() {
+        .filter(|name| !name.is_empty())
+    {
+        match lsof_readings(name) {
+            Some(readings) => dirs.extend(readings.iter().map(|r| path_from_bytes(r))),
+            None => unreadable.push(paths::display(&path_from_bytes(name))),
+        }
+    }
+    if dirs.is_empty() && unreadable.is_empty() {
         return ProcessDirs::Unknown("lsof listed no process".to_string());
     }
     dirs.sort();
     dirs.dedup();
-    ProcessDirs::Known(dirs)
+    if unreadable.is_empty() {
+        ProcessDirs::Known(dirs)
+    } else {
+        unreadable.sort();
+        unreadable.dedup();
+        ProcessDirs::Partial { dirs, unreadable }
+    }
+}
+
+/// The names one `lsof` name can stand for. lsof prints `\\` for `\`, `\n`, `\t`, `\r`, `\b`
+/// and `\f` for those characters, `\xNN` for other bytes it won't print (with `LC_ALL=C`, every
+/// byte from 0x80), and `^@` to `^_` and `^?` for the other control characters, but a literal `^`
+/// as itself: so `^A` is either a control character or the two characters, and both readings are
+/// given. `None` when the text holds an escape lsof doesn't write, or too many `^`.
+fn lsof_readings(text: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut readings: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'\\' => {
+                let (byte, used) = match *text.get(i + 1)? {
+                    b'\\' => (b'\\', 2),
+                    b'n' => (b'\n', 2),
+                    b't' => (b'\t', 2),
+                    b'r' => (b'\r', 2),
+                    b'b' => (0x08, 2),
+                    b'f' => (0x0c, 2),
+                    b'x' => {
+                        let hex = std::str::from_utf8(text.get(i + 2..i + 4)?).ok()?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        (u8::from_str_radix(hex, 16).ok()?, 4)
+                    }
+                    _ => return None,
+                };
+                readings.iter_mut().for_each(|r| r.push(byte));
+                i += used;
+            }
+            b'^' if text
+                .get(i + 1)
+                .is_some_and(|c| (b'@'..=b'_').contains(c) || *c == b'?') =>
+            {
+                let c = text[i + 1];
+                if readings.len() * 2 > MAX_LSOF_READINGS {
+                    return None;
+                }
+                let control = if c == b'?' { 0x7f } else { c - 0x40 };
+                let mut more = readings.clone();
+                readings
+                    .iter_mut()
+                    .for_each(|r| r.extend_from_slice(&[b'^', c]));
+                more.iter_mut().for_each(|r| r.push(control));
+                readings.extend(more);
+                i += 2;
+            }
+            byte => {
+                readings.iter_mut().for_each(|r| r.push(byte));
+                i += 1;
+            }
+        }
+    }
+    Some(readings)
 }
 
 /// The working folders of the processes `uid` owns, from a `/proc`-like folder (`proc_root` is
@@ -183,14 +264,45 @@ fn vanished(e: &io::Error) -> bool {
 /// - The agents' own lock files ([`AGENT_LOCK_FILES`]) inside the item.
 /// - `dirs`: a process working in the item or anywhere inside it, matched by identity.
 /// - Windows: a file directly under the item open in any process (Restart Manager).
-/// - A change within [`IN_USE_WINDOW`] of `clock`, by Swift's walk: build output directly in the
-///   item and git's internals other than `index`, `HEAD`, `logs/HEAD` and `FETCH_HEAD` don't
-///   count. A walk that couldn't read everything can show the item in use, never idle.
+/// - A change within [`IN_USE_WINDOW`] of `clock`, by Swift's walk (see [`ChangeWalk`]): build
+///   output directly in the item and git's internals other than `index`, `HEAD`, `logs/HEAD` and
+///   `FETCH_HEAD` don't count. A walk that couldn't go everywhere can show the item in use, never
+///   idle.
 pub fn in_use(
     path: &Path,
     dirs: &ProcessDirs,
     clock: &dyn Clock,
     git_admin: Option<&Path>,
+) -> InUse {
+    in_use_with(path, dirs, clock, git_admin, ChangeWalk::default())
+}
+
+/// How the change-time walk goes over an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeWalk {
+    /// Entries looked at before the walk stops (then it can't show the item idle).
+    pub max_entries: usize,
+    /// The item is build output: folders in it named like build output are walked too (they are
+    /// skipped only directly in a checkout).
+    pub build_output: bool,
+}
+
+impl Default for ChangeWalk {
+    fn default() -> ChangeWalk {
+        ChangeWalk {
+            max_entries: NESTED_SEARCH_ENTRIES,
+            build_output: false,
+        }
+    }
+}
+
+/// [`in_use`], with the change-time walk set by `walk`.
+pub fn in_use_with(
+    path: &Path,
+    dirs: &ProcessDirs,
+    clock: &dyn Clock,
+    git_admin: Option<&Path>,
+    walk: ChangeWalk,
 ) -> InUse {
     let mut unknown: Vec<String> = Vec::new();
     let mut check = |result: Result<Option<String>, String>| -> Option<InUse> {
@@ -226,7 +338,7 @@ pub fn in_use(
     if let Some(yes) = check(open_files::open_file_under(path)) {
         return yes;
     }
-    if let Some(yes) = check(changed_recently(path, clock.now())) {
+    if let Some(yes) = check(changed_recently(path, clock.now(), walk)) {
         return yes;
     }
     if unknown.is_empty() {
@@ -278,8 +390,9 @@ fn git_lock(admin: &Path) -> Result<Option<String>, String> {
 /// first, then with the folder's links resolved and its ancestors compared by identity (so a
 /// spelling through a link, or in another case, still matches).
 fn process_inside(path: &Path, dirs: &ProcessDirs) -> Result<Option<String>, String> {
-    let dirs = match dirs {
-        ProcessDirs::Known(dirs) => dirs,
+    let (dirs, unreadable) = match dirs {
+        ProcessDirs::Known(dirs) => (dirs, &[][..]),
+        ProcessDirs::Partial { dirs, unreadable } => (dirs, &unreadable[..]),
         ProcessDirs::Unknown(why) => return Err(format!("processes could not be listed: {why}")),
     };
     let found = |dir: &Path| {
@@ -309,110 +422,158 @@ fn process_inside(path: &Path, dirs: &ProcessDirs) -> Result<Option<String>, Str
             return found(dir);
         }
     }
-    Ok(None)
-}
-
-/// A change within [`IN_USE_WINDOW`] before `now`.
-fn changed_recently(path: &Path, now: SystemTime) -> Result<Option<String>, String> {
-    let walk = change_walk(path);
-    let limit = now.checked_sub(IN_USE_WINDOW);
-    if let Some(newest) = walk.newest
-        && limit.is_none_or(|limit| newest > limit)
-    {
-        return Ok(Some("it changed within the last 24 hours".to_string()));
-    }
-    if let Some(first) = walk.unreadable.first() {
+    if !unreadable.is_empty() {
         return Err(format!(
-            "{} entries could not be read for its change time (first: {})",
-            walk.unreadable.len(),
-            paths::display(first)
+            "lsof printed working folders whose names can't be read back: {}",
+            unreadable.join(", ")
         ));
     }
-    if walk.newest.is_none() {
-        return Err("its change time could not be read".to_string());
-    }
     Ok(None)
 }
 
-/// The newest change found, and what couldn't be read.
-#[derive(Default)]
-struct Walk {
-    newest: Option<SystemTime>,
-    unreadable: Vec<PathBuf>,
+/// A change within [`IN_USE_WINDOW`] before `now`, by Swift's change-time walk over `path`
+/// (`repoIdleSince`, applied to the item): the item itself and everything in it, except entries
+/// named like build output directly in it (unless it is build output itself), and of a `.git`
+/// folder directly in it only [`GIT_FILES`]. Links are not followed. The walk stops at the first
+/// recent change; a folder on another volume (its own entry counts), an entry that can't be read,
+/// or reaching `walk.max_entries` leaves it incomplete, which can't show the item idle.
+fn changed_recently(
+    path: &Path,
+    now: SystemTime,
+    options: ChangeWalk,
+) -> Result<Option<String>, String> {
+    let mut walk = Walk {
+        limit: now.checked_sub(IN_USE_WINDOW),
+        options,
+        seen: 0,
+        missed: 0,
+        first_missed: None,
+    };
+    if let Some(recent) = walk.find_recent(path) {
+        return Ok(Some(format!(
+            "it changed within the last 24 hours ({})",
+            paths::display(&recent)
+        )));
+    }
+    match walk.first_missed {
+        Some(first) => Err(format!(
+            "its change time could not be read completely ({} parts not walked; first: {first})",
+            walk.missed
+        )),
+        None => Ok(None),
+    }
 }
 
 /// The files of a `.git` folder that change on commit, checkout, staging and fetch (Swift's
 /// `repoIdleSince`); the rest of git's internals don't count.
 const GIT_FILES: [&str; 4] = ["index", "HEAD", "logs/HEAD", "FETCH_HEAD"];
 
-/// Swift's change-time walk over `path` (`repoIdleSince`, applied to the item): the item itself
-/// and everything in it, except entries named like build output directly in it, and of a `.git`
-/// folder directly in it only [`GIT_FILES`]. Links are not followed and other volumes not entered
-/// (their own entries count).
-fn change_walk(path: &Path) -> Walk {
-    let mut walk = Walk::default();
-    let root = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(_) => {
-            walk.unreadable.push(path.to_path_buf());
-            return walk;
-        }
-    };
-    note(&mut walk, &root);
-    if !root.is_dir() || paths::is_link_or_reparse(path).unwrap_or(true) {
-        return walk;
-    }
-    let volume = volume_of(&root);
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let top = dir == path;
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => {
-                walk.unreadable.push(dir);
-                continue;
-            }
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                walk.unreadable.push(dir.clone());
-                break;
-            };
-            let child = entry.path();
-            let name = entry.file_name();
-            if top && is_regenerable_name(&name) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&child) else {
-                walk.unreadable.push(child);
-                continue;
-            };
-            if top && name == ".git" && meta.is_dir() {
-                for file in GIT_FILES {
-                    let inner = join_rel(&child, file);
-                    match fs::symlink_metadata(&inner) {
-                        Ok(meta) => note(&mut walk, &meta),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(_) => walk.unreadable.push(inner),
-                    }
-                }
-                continue;
-            }
-            note(&mut walk, &meta);
-            if meta.is_dir()
-                && !paths::is_link_or_reparse(&child).unwrap_or(true)
-                && volume_of(&meta) == volume
-            {
-                pending.push(child);
-            }
-        }
-    }
-    walk
+/// One change-time walk: what counts as recent, and what couldn't be walked.
+struct Walk {
+    /// Changed after this: recent (`None`: everything is).
+    limit: Option<SystemTime>,
+    options: ChangeWalk,
+    seen: usize,
+    missed: usize,
+    first_missed: Option<String>,
 }
 
-fn note(walk: &mut Walk, meta: &fs::Metadata) {
-    if let Ok(modified) = meta.modified() {
-        walk.newest = walk.newest.max(Some(modified));
+impl Walk {
+    fn miss(&mut self, what: String) {
+        self.missed += 1;
+        if self.first_missed.is_none() {
+            self.first_missed = Some(what);
+        }
+    }
+
+    /// True when `meta` (of `path`) changed recently; a change time that can't be read is missed.
+    fn recent(&mut self, path: &Path, meta: &fs::Metadata) -> bool {
+        match meta.modified() {
+            Ok(time) => self.limit.is_none_or(|limit| time > limit),
+            Err(e) => {
+                self.miss(format!("{} ({e})", paths::display(path)));
+                false
+            }
+        }
+    }
+
+    /// The first recently changed entry found, if any.
+    fn find_recent(&mut self, path: &Path) -> Option<PathBuf> {
+        let root = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.miss(format!("{} ({e})", paths::display(path)));
+                return None;
+            }
+        };
+        if self.recent(path, &root) {
+            return Some(path.to_path_buf());
+        }
+        if !root.is_dir() || paths::is_link_or_reparse(path).unwrap_or(true) {
+            return None;
+        }
+        let volume = volume_of(&root);
+        let mut pending = vec![path.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let top = dir == path;
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    self.miss(format!("{} ({e})", paths::display(&dir)));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        self.miss(format!("{} ({e})", paths::display(&dir)));
+                        break;
+                    }
+                };
+                self.seen += 1;
+                if self.seen > self.options.max_entries {
+                    let max = self.options.max_entries;
+                    self.miss(format!("the walk stopped after {max} entries"));
+                    return None;
+                }
+                let child = entry.path();
+                let name = entry.file_name();
+                if top && !self.options.build_output && is_regenerable_name(&name) {
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&child) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        self.miss(format!("{} ({e})", paths::display(&child)));
+                        continue;
+                    }
+                };
+                if top && name == ".git" && meta.is_dir() {
+                    for file in GIT_FILES {
+                        let inner = join_rel(&child, file);
+                        match fs::symlink_metadata(&inner) {
+                            Ok(meta) if self.recent(&inner, &meta) => return Some(inner),
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => self.miss(format!("{} ({e})", paths::display(&inner))),
+                        }
+                    }
+                    continue;
+                }
+                if self.recent(&child, &meta) {
+                    return Some(child);
+                }
+                if meta.is_dir() && !paths::is_link_or_reparse(&child).unwrap_or(true) {
+                    if volume_of(&meta) == volume {
+                        pending.push(child);
+                    } else {
+                        self.miss(format!("{} is on another volume", paths::display(&child)));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

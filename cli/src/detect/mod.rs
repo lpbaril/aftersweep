@@ -162,7 +162,10 @@ impl Detector {
         let mut protected = Vec::new();
         for path in &candidates.paths {
             match self.classify_in(&ctx, path) {
-                Some(Found::Listed(item)) => found.push(item),
+                Some(Found::Listed(mut item)) => {
+                    self.fill_details(&ctx, &mut item);
+                    found.push(item);
+                }
                 Some(Found::Refused(kept)) => protected.push(kept),
                 None => {}
             }
@@ -222,17 +225,43 @@ impl Detector {
 
     /// The leftover at `path`, exactly as [`scan`](Detector::scan) would list it (the same checks,
     /// run again for this one path), or `None` when the scan wouldn't list it: also when design
-    /// rule 6 refuses it. A link or reparse point is never one.
+    /// rule 6 refuses it. A link or reparse point is never one. Scan-level problems that concern
+    /// the item are on it: `process_unreadable` (and then it is never idle) and
+    /// `history_unreadable`.
     pub fn classify(&self, path: &Path) -> Option<Leftover> {
         if paths::is_link_or_reparse(path).unwrap_or(true) {
             return None;
         }
         let path = paths::resolve(path).ok()?;
         let ctx = self.context();
-        match self.classify_in(&ctx, &path)? {
-            Found::Listed(item) => Some(item),
-            Found::Refused(_) => None,
+        let mut item = match self.classify_in(&ctx, &path)? {
+            Found::Listed(item) => item,
+            Found::Refused(_) => return None,
+        };
+        self.fill_details(&ctx, &mut item);
+        // What the scan would report on its own, as far as it concerns this item: a process whose
+        // folder couldn't be read may be working in it, and an unreadable history may name who
+        // made it.
+        let unread_processes: Vec<Problem> = ctx
+            .processes
+            .get()
+            .map(|(_, problems)| problems.clone())
+            .unwrap_or_default();
+        if !unread_processes.is_empty() && item.in_use == InUse::No {
+            item.in_use = InUse::Unknown {
+                why: format!(
+                    "the working folders of {} of this user's processes could not be read",
+                    unread_processes.len()
+                ),
+            };
+            item.problems.extend(inuse::unknown_problem(&item.in_use));
         }
+        for problem in unread_processes.into_iter().chain(ctx.authors.problems()) {
+            if !item.problems.contains(&problem) {
+                item.problems.push(problem);
+            }
+        }
+        Some(item)
     }
 
     /// True when the scan would show `path` as protected: a candidate design rule 6 refuses, or,
@@ -331,8 +360,6 @@ impl Detector {
     /// about it: listed, or refused. Shared by `scan`, `classify` and `is_protected`.
     fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Found> {
         let mut item = self.classify_raw(ctx, path)?;
-        self.check_in_use(ctx, &mut item);
-        item.author = ctx.authors.author(&item);
         let verdict = protect::check_candidate(
             &ctx.guard,
             &self.limits,
@@ -341,6 +368,10 @@ impl Detector {
             &mut item,
         );
         Some(if verdict.refused {
+            // Nothing will act on it, so whether something works in it isn't asked.
+            item.in_use = InUse::Unknown {
+                why: "not checked: design rule 6 refuses it".to_string(),
+            };
             // Named paths a refused candidate shows are not shown again on their own.
             ctx.touched.borrow_mut().extend(verdict.touched);
             Found::Refused(Protected {
@@ -354,19 +385,30 @@ impl Detector {
         })
     }
 
+    /// For an item that stays listed: whether something is working in it (design rule 9) and who
+    /// made it (design rule 12). Refused candidates and `is_protected` don't need either.
+    fn fill_details(&self, ctx: &Context, item: &mut Leftover) {
+        self.check_in_use(ctx, item);
+        item.author = ctx.authors.author(item);
+    }
+
     /// Whether something is working in `item` (design rule 9), with git's locks read from the
     /// item's real admin folder. When that folder can't be found the item is never idle.
     fn check_in_use(&self, ctx: &Context, item: &mut Leftover) {
-        let dirs = ctx.processes.get_or_init(|| {
+        let (dirs, _) = ctx.processes.get_or_init(|| {
             let (dirs, problems) = (self.processes)();
-            for problem in problems {
-                ctx.problems.add(problem);
+            for problem in &problems {
+                ctx.problems.add(problem.clone());
             }
-            dirs
+            (dirs, problems)
         });
         let admin = git_admin(item);
         let admin_path = admin.as_ref().ok().and_then(|a| a.as_deref());
-        let state = inuse::in_use(&item.path, dirs, self.clock.as_ref(), admin_path);
+        let walk = inuse::ChangeWalk {
+            max_entries: self.limits.entries,
+            build_output: item.kind == Kind::Regenerable,
+        };
+        let state = inuse::in_use_with(&item.path, dirs, self.clock.as_ref(), admin_path, walk);
         item.in_use = match (state, admin) {
             (InUse::No, Err(why)) => InUse::Unknown { why },
             (InUse::Unknown { why }, Err(admin)) => InUse::Unknown {
@@ -469,8 +511,9 @@ pub(crate) struct Context {
     /// Which of the guard's paths a refused candidate was, was inside or held (through files R22
     /// leaves).
     touched: RefCell<HashSet<usize>>,
-    /// The processes' working folders, listed once, when the first item needs them.
-    processes: OnceCell<ProcessDirs>,
+    /// The processes' working folders (and problems with single processes), listed once, when
+    /// the first item needs them.
+    processes: OnceCell<(ProcessDirs, Vec<Problem>)>,
     authors: AuthorFinder,
     problems: Problems,
 }

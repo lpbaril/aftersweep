@@ -14,7 +14,7 @@ use aftersweep_core::detect::tasks::matches_task_name;
 use aftersweep_core::git::Git;
 use aftersweep_core::inuse::ProcessDirs;
 use aftersweep_core::location::{CloudRoot, Location, LocationEnv};
-use aftersweep_core::model::{AgentTag, Kind, Leftover, Scan, codes};
+use aftersweep_core::model::{AgentTag, InUse, Kind, Leftover, Scan, codes};
 use aftersweep_core::paths::{self, same_path};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -534,7 +534,23 @@ fn large_regenerable_folder_size_is_reported() {
     let found = find(&scan, &modules).expect("listed");
     assert_eq!(found.kind, Kind::Regenerable);
     assert!(found.size.unwrap() >= 100_000, "{:?}", found.size);
-    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    // On Windows the Restart Manager can't be asked about 10,000 files at the item's top, so
+    // whether something has one open is unknown; that is the only problem.
+    #[cfg(windows)]
+    {
+        assert!(
+            matches!(found.in_use, InUse::Unknown { ref why } if why.contains("open handles")),
+            "{:?}",
+            found.in_use
+        );
+        let codes: Vec<&str> = found.problems.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, [codes::IN_USE_UNKNOWN], "{:?}", found.problems);
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(found.in_use, InUse::No);
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+    }
     assert!(
         start.elapsed() < Duration::from_secs(30),
         "{:?}",

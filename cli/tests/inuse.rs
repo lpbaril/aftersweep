@@ -11,7 +11,7 @@ use aftersweep_core::authors::HistorySources;
 use aftersweep_core::clock::FixedClock;
 use aftersweep_core::detect::Detector;
 use aftersweep_core::git::Git;
-use aftersweep_core::inuse::{IN_USE_WINDOW, ProcessDirs, in_use};
+use aftersweep_core::inuse::{ChangeWalk, IN_USE_WINDOW, ProcessDirs, in_use, in_use_with};
 use aftersweep_core::location::LocationEnv;
 use aftersweep_core::model::{InUse, Kind, Leftover, Problem, codes};
 use aftersweep_core::paths;
@@ -125,7 +125,7 @@ fn lsof_that_hangs_or_fails_means_unknown_not_idle() {
     }
     #[cfg(target_os = "macos")]
     match aftersweep_core::inuse::lsof_dirs(Path::new("/usr/sbin/lsof"), Duration::from_secs(30)) {
-        ProcessDirs::Known(dirs) => assert!(!dirs.is_empty()),
+        ProcessDirs::Known(dirs) | ProcessDirs::Partial { dirs, .. } => assert!(!dirs.is_empty()),
         ProcessDirs::Unknown(why) => panic!("lsof: {why}"),
     }
 
@@ -319,9 +319,35 @@ fn partial_walk_can_prove_in_use_but_never_idle() {
     assert!(is_yes(&state), "{state:?}");
 }
 
+/// The environment variable that makes `hold_file_open_for_test` hold a file open.
+#[cfg(windows)]
+const HOLD: &str = "AFTERSWEEP_TEST_HOLD_FILE";
+
+/// Run by `file_held_open_makes_item_in_use` as a child process: holds the file named in `HOLD`
+/// open until killed. Does nothing in a normal test run.
+#[cfg(windows)]
+#[test]
+fn hold_file_open_for_test() {
+    let Some(path) = std::env::var_os(HOLD) else {
+        return;
+    };
+    let _file = fs::File::open(&path).unwrap();
+    println!("holding the file open");
+    std::thread::sleep(Duration::from_secs(120));
+}
+
 #[cfg(windows)]
 #[test]
 fn file_held_open_makes_item_in_use() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let tmp = tempfile::TempDir::new().unwrap();
     let item = tmp.path().join("item");
     fs::create_dir(&item).unwrap();
@@ -330,7 +356,219 @@ fn file_held_open_makes_item_in_use() {
     let clock = FixedClock(SystemTime::now() + 2 * DAY);
     let none = ProcessDirs::Known(Vec::new());
     assert_eq!(in_use(&item, &none, &clock, None), InUse::No);
-    let open = fs::File::open(&held).unwrap();
+    // Another process holds it: this test binary again, running only the helper above.
+    let mut child = Kill(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hold_file_open_for_test", "--nocapture"])
+            .env(HOLD, &held)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let out = BufReader::new(child.0.stdout.take().unwrap());
+    let holding = out
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("holding the file open"));
+    assert!(holding, "the helper process didn't open the file");
     assert!(is_yes(&in_use(&item, &none, &clock, None)));
-    drop(open);
+    drop(child);
+}
+
+#[cfg(windows)]
+#[test]
+fn too_many_files_to_check_for_open_handles_is_unknown() {
+    use aftersweep_core::inuse::MAX_OPEN_FILE_CHECKS;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let item = tmp.path().join("item");
+    fs::create_dir(&item).unwrap();
+    for n in 0..=MAX_OPEN_FILE_CHECKS {
+        fs::write(item.join(format!("f{n}")), "x").unwrap();
+    }
+    let clock = FixedClock(SystemTime::now() + 2 * DAY);
+    let none = ProcessDirs::Known(Vec::new());
+    match in_use(&item, &none, &clock, None) {
+        InUse::Unknown { why } => assert!(why.contains("open handles"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A fake `lsof` that prints `names` as `n` lines of one process each (as lsof's text).
+#[cfg(unix)]
+fn fake_lsof(dir: &Path, names: &[&[u8]]) -> ProcessDirs {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = Vec::new();
+    for (pid, name) in names.iter().enumerate() {
+        out.extend_from_slice(format!("p{}\nfcwd\nn", pid + 1).as_bytes());
+        out.extend_from_slice(name);
+        out.push(b'\n');
+    }
+    let text = dir.join("lsof-out.txt");
+    fs::write(&text, out).unwrap();
+    let script = dir.join("lsof");
+    let quoted = text.to_str().unwrap().replace('\'', r"'\''");
+    fs::write(&script, format!("#!/bin/sh\nexec cat '{quoted}'\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    aftersweep_core::inuse::lsof_dirs(&script, Duration::from_secs(10))
+}
+
+#[cfg(unix)]
+#[test]
+fn lsof_escaped_names_are_read_back() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = paths::resolve(tmp.path()).unwrap();
+    let bin = tempfile::TempDir::new().unwrap();
+    let make = |name: &[u8]| {
+        let path = base.join(OsStr::from_bytes(name));
+        fs::create_dir_all(path.join("src")).unwrap();
+        path
+    };
+    let other = make(b"other");
+    let clock = FixedClock(SystemTime::now() + 2 * DAY);
+    let at = |escaped: &[u8]| {
+        let mut name = base.as_os_str().as_bytes().to_vec();
+        name.push(b'/');
+        name.extend_from_slice(escaped);
+        name
+    };
+    // How lsof prints each name with LC_ALL=C (checked against /usr/sbin/lsof on macOS).
+    let cases: [(&[u8], &[u8]); 4] = [
+        (b"caf\xc3\xa9", br"caf\xc3\xa9/src"),
+        (br"back\slash", br"back\\slash"),
+        (b"new\nline", br"new\nline/src"),
+        (b"tab\tbed", br"tab\tbed"),
+    ];
+    for (real, printed) in cases {
+        let item = make(real);
+        let dirs = fake_lsof(bin.path(), &[&at(printed)]);
+        assert!(matches!(dirs, ProcessDirs::Known(_)), "{dirs:?}");
+        assert!(is_yes(&in_use(&item, &dirs, &clock, None)), "{dirs:?}");
+        assert_eq!(in_use(&other, &dirs, &clock, None), InUse::No);
+    }
+    // `^A` is a control character or the two characters: either may be the process's folder.
+    let control = make(b"x\x01y");
+    let caret = make(b"x^Ay");
+    let dirs = fake_lsof(bin.path(), &[&at(b"x^Ay")]);
+    assert!(is_yes(&in_use(&control, &dirs, &clock, None)), "{dirs:?}");
+    assert!(is_yes(&in_use(&caret, &dirs, &clock, None)), "{dirs:?}");
+    assert_eq!(in_use(&other, &dirs, &clock, None), InUse::No);
+    // An escape lsof doesn't write: the folder can't be known, so no item is idle...
+    let dirs = fake_lsof(bin.path(), &[&at(br"odd\qname")]);
+    assert!(matches!(dirs, ProcessDirs::Partial { .. }), "{dirs:?}");
+    match in_use(&other, &dirs, &clock, None) {
+        InUse::Unknown { why } => assert!(why.contains(r"odd\\qname"), "{why}"),
+        state => panic!("{state:?}"),
+    }
+    // ...but another process can still show one in use.
+    let dirs = fake_lsof(bin.path(), &[&at(br"odd\qname"), &at(b"other/src")]);
+    assert!(is_yes(&in_use(&other, &dirs, &clock, None)));
+}
+
+#[cfg(unix)]
+#[test]
+fn lsof_runs_in_the_c_locale() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::TempDir::new().unwrap();
+    let script = bin.path().join("lsof");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'p1\\nfcwd\\nn/%s\\n' \"$LC_ALL\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        aftersweep_core::inuse::lsof_dirs(&script, Duration::from_secs(10)),
+        ProcessDirs::Known(vec![PathBuf::from("/C")])
+    );
+}
+
+#[test]
+fn change_walk_stops_at_its_entry_limit_or_the_first_change() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let item = tmp.path().join("item");
+    fs::create_dir_all(item.join("sub")).unwrap();
+    for n in 0..20 {
+        fs::write(item.join("sub").join(format!("f{n}")), "x").unwrap();
+    }
+    let now = SystemTime::now() + 2 * DAY;
+    let clock = FixedClock(now);
+    let none = ProcessDirs::Known(Vec::new());
+    let bounded = |max_entries| ChangeWalk {
+        max_entries,
+        build_output: false,
+    };
+    assert_eq!(in_use(&item, &none, &clock, None), InUse::No);
+    match in_use_with(&item, &none, &clock, None, bounded(5)) {
+        InUse::Unknown { why } => assert!(why.contains("stopped after 5 entries"), "{why}"),
+        state => panic!("{state:?}"),
+    }
+    // A recent change found before the limit proves it in use.
+    set_mtime(&item, now - Duration::from_secs(60));
+    assert!(is_yes(&in_use_with(&item, &none, &clock, None, bounded(0))));
+}
+
+#[test]
+fn build_output_item_walks_folders_named_like_build_output() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let item = tmp.path().join("node_modules");
+    fs::create_dir_all(item.join("dist")).unwrap();
+    let file = item.join("dist").join("x.js");
+    fs::write(&file, "x").unwrap();
+    let now = SystemTime::now() + 2 * DAY;
+    set_mtime(&file, now - Duration::from_secs(60));
+    let clock = FixedClock(now);
+    let none = ProcessDirs::Known(Vec::new());
+    let walk = |build_output| ChangeWalk {
+        build_output,
+        ..ChangeWalk::default()
+    };
+    // In a checkout, `dist` at the top is build output and doesn't count...
+    assert_eq!(
+        in_use_with(&item, &none, &clock, None, walk(false)),
+        InUse::No
+    );
+    // ...but inside build output everything does.
+    assert!(is_yes(&in_use_with(&item, &none, &clock, None, walk(true))));
+}
+
+#[test]
+fn single_path_check_carries_unreadable_processes() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let idle = fake.worktree(&repo, "idle", Some("b"));
+    let now = SystemTime::now() + 2 * DAY;
+    let home = fake.home();
+    let d = Detector::new(
+        home.clone(),
+        Vec::new(),
+        Git::find().expect("find git"),
+        Box::new(FixedClock(now)),
+        LocationEnv::new(Vec::new(), false, &home),
+    )
+    .with_processes(Box::new(|| {
+        let problem = Problem::new(
+            codes::PROCESS_UNREADABLE,
+            "the working folder of process 300 could not be read",
+        );
+        (ProcessDirs::Known(Vec::new()), vec![problem])
+    }))
+    .with_histories(HistorySources::new(
+        Vec::new(),
+        fake.root().join("no-claude"),
+        None,
+    ));
+    // The scan reports the process once, for the whole scan.
+    let scan = d.scan();
+    assert!(
+        scan.problems
+            .iter()
+            .any(|p| p.code == codes::PROCESS_UNREADABLE)
+    );
+    // A check of one path (as stage 2 does before acting) never calls the item idle.
+    let item = classify(&d, &idle);
+    assert!(is_unknown(&item.in_use), "{:?}", item.in_use);
+    assert!(item.has_problem(codes::IN_USE_UNKNOWN));
+    assert!(item.has_problem(codes::PROCESS_UNREADABLE));
 }

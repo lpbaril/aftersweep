@@ -699,3 +699,102 @@ fn classify_fills_author_from_history() {
     assert_eq!(by.conversation_id.as_deref(), Some(session));
     assert!(by.matched);
 }
+
+#[test]
+fn claude_search_falls_back_to_other_project_folders() {
+    let tmp = TempDir::new().unwrap();
+    let path = "/Users/x/proj/.claude/worktrees/a";
+    let projects = tmp.path().join("claude-projects");
+    // The folder named after the item holds a session about something else...
+    let elsewhere = "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a";
+    file(
+        &projects,
+        &format!("-Users-x-proj--claude-worktrees-a/{elsewhere}.jsonl"),
+        &[&json_line("/Users/x/other")],
+    );
+    // ...and another folder holds the one that made it.
+    let session = "6f1c9a52-3b7d-4e0a-8f21-9c4d5e6f7a8b";
+    file(
+        &projects,
+        &format!("-Users-x-home/{session}.jsonl"),
+        &[&json_line(path)],
+    );
+    let found = author(sources(vec![], projects, None), &item(path, &[], None)).unwrap();
+    assert_eq!(found.conversation_id.as_deref(), Some(session));
+}
+
+#[test]
+fn folders_in_archived_codex_sessions_are_not_problems() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let archived = home.join(".codex").join("archived_sessions");
+    fs::create_dir_all(archived.join("2026")).unwrap();
+    file(&archived, "rollout-1.jsonl.zst", &[b"compressed"]);
+    let (found, problems) = find_author(
+        &item("/Users/x/proj/w", &[], None),
+        &HistorySources::live(home),
+    );
+    assert_eq!(found, None);
+    assert_eq!(problems, Vec::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_project_entry_that_cannot_be_examined_is_a_problem() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let projects = tmp.path().join("claude-projects");
+    fs::create_dir_all(projects.join("-Users-x-proj")).unwrap();
+    // Listed but not searchable: names can be read, entries can't be examined.
+    fs::set_permissions(&projects, fs::Permissions::from_mode(0o444)).unwrap();
+    let examinable = fs::symlink_metadata(projects.join("-Users-x-proj")).is_ok();
+    let (found, problems) = find_author(
+        &item("/Users/x/proj/w", &[], None),
+        &sources(vec![], projects.clone(), None),
+    );
+    fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+    if examinable {
+        // Running as root: nothing is unreadable.
+        return;
+    }
+    assert_eq!(found, None);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.code == codes::HISTORY_UNREADABLE && p.text.contains("-Users-x-proj")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn classify_carries_unreadable_history() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let wt = fake.worktree(&repo, "proj/.claude/worktrees/a", Some("b1"));
+    // A Codex history that is a folder can't be read.
+    let broken = fake.root().join("state_9.sqlite");
+    fs::create_dir_all(&broken).unwrap();
+    let home = fake.home();
+    let now = SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60);
+    let detector = Detector::new(
+        home.clone(),
+        Vec::new(),
+        Git::find().unwrap(),
+        Box::new(FixedClock(now)),
+        LocationEnv::new(Vec::new(), false, &home),
+    )
+    .with_processes(Box::new(|| (ProcessDirs::Known(Vec::new()), Vec::new())))
+    .with_histories(HistorySources::new(
+        vec![broken],
+        fake.root().join("no-claude"),
+        None,
+    ));
+    let found = detector.classify(&wt).expect("a worktree");
+    // Only its marker says who made it.
+    assert!(found.author.as_ref().is_some_and(|a| !a.matched));
+    assert!(
+        found.has_problem(codes::HISTORY_UNREADABLE),
+        "{:?}",
+        found.problems
+    );
+}
