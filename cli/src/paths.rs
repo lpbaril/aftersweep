@@ -124,7 +124,7 @@ fn push_shown(out: &mut String, c: char) {
 
 /// Unicode general categories Cc, Cf, Zl and Zp: the same set as `UntrustedText.isControl` in
 /// `UntrustedText.swift` (Unicode 16; checked against Swift's own answer for every scalar).
-fn is_control(c: char) -> bool {
+pub fn is_control(c: char) -> bool {
     matches!(
         c as u32,
         0x0000..=0x001F

@@ -49,11 +49,11 @@ A Swift test that cannot apply off the Mac is listed here with one line saying w
 | `testIsProtectedAgreesWithListingForProjectRootNamed` | `protect::is_protected_agrees_with_listing_for_project_root_named` | ported (`Detector::is_protected` against `scan`; Rust has no batch `classify([url])`, so `classify` is checked per path) |
 | `testWorktreeChangedTodayOrWithProcessInsideIsInUse` | `inuse::worktree_changed_today_or_with_process_inside_is_in_use` | ported (process list injected; the clock is set ahead instead of ageing the folders) |
 | `testLsofThatHangsOrFailsMeansUnknownNotIdle` | `inuse::lsof_that_hangs_or_fails_means_unknown_not_idle` | ported; the fake `lsof` scripts are Unix only (`#!/bin/sh`), the real `/usr/sbin/lsof` is run on macOS only, and the detector part (an unknown process list makes the item unknown with `in_use_unknown`) runs everywhere |
-| `testCodexConversationFoundNearPath` | `authors::codex_conversation_found_near_path` | ported; `safeOpenCommand` is not (opening a conversation is stage 2) |
-| `testClaudeSessionIsTheFileName` | `authors::claude_session_is_the_file_name` | ported with UUID session names: `abc-123` is not a Claude Code id and is dropped (design rule 11); `safeOpenCommand` is not ported (stage 2) |
+| `testCodexConversationFoundNearPath` | `authors::codex_conversation_found_near_path` | ported; its `safeOpenCommand` check is covered by `cli::open_conversation_script_runs_resume_command` |
+| `testClaudeSessionIsTheFileName` | `authors::claude_session_is_the_file_name` | ported with UUID session names: `abc-123` is not a Claude Code id and is dropped (design rule 11); its `safeOpenCommand` check is covered by `cli::open_conversation_script_runs_resume_command` |
 | `testMarkerOnlyGivesAuthorWithoutConversation` | `authors::marker_only_gives_author_without_conversation` | ported (`matched: false`) |
 | `testNothingFoundGivesNil` | `authors::nothing_found_gives_nil` | ported (also: no problem for history folders that don't exist) |
-| `testBbSearchGivesThreadId` | `authors::bb_search_gives_thread_id` | ported (bb's search injected as a closure, as in Swift); `safeOpenCommand` is not (stage 2) |
+| `testBbSearchGivesThreadId` | `authors::bb_search_gives_thread_id` | ported (bb's search injected as a closure, as in Swift); its `safeOpenCommand` check is covered by `cli::open_conversation_script_runs_resume_command` (`bb thread show`, see below) |
 | `testHugeFileIsReadInChunksAndCapped` | `authors::huge_file_is_read_in_chunks_and_capped` | ported |
 | `testSuggestedAgentIsMajorityInstalled` | `authors::suggested_agent_is_majority_installed` | ported; the Mac app's settings aren't read, so the fallback is `NO_SETTINGS_FALLBACK` (Claude Code, design rule 12) |
 | `testNewestMatchingClaudeSessionWinsByModificationDate` | `authors::newest_matching_claude_session_wins_by_modification_date` | ported |
@@ -67,6 +67,8 @@ A Swift test that cannot apply off the Mac is listed here with one line saying w
 | `testCodexReviewSessionIsNotTheAuthor` | `authors::codex_review_session_is_not_the_author` | ported |
 | `testReviewSessionFromBeforeTheRenameIsNotTheAuthor` | `authors::review_session_from_before_the_rename_is_not_the_author` | ported |
 | `testBbReviewThreadIsNotTheAuthor` | `authors::bb_review_thread_is_not_the_author` | ported |
+| `testOpenConversationScriptRunsResumeCommand` | `cli::open_conversation_script_runs_resume_command` | ported for the commands `aftersweep conversation` prints (no launch script: the CLI prints the `cd` and the resume command); Codex and Claude Code ids are UUIDs (design rule 11); bb is `bb thread show <id>` (the design's author table) where the Mac app runs `bb thread open <id>` |
+| `testOpenConversationThrowsWithoutConversationOrWithBadID` | `cli::open_conversation_throws_without_conversation_or_with_bad_id` | ported (every bad id of Swift's list, for each agent); the brief part waits for briefs (stage 2) |
 
 ## Worktrees and uncommitted work (`detect/`, design rules 2 and 3)
 
@@ -217,3 +219,30 @@ Authors (port of `LeftoverAuthors.swift`): Codex files first (`~/.codex/state_*.
 - As Swift, whole-path matching checks only the one byte after a match (a path followed by `-x` in a longer name is no match; one followed by `/` is a match, which takes a session about a folder inside the item as its author). The Windows spellings are matched byte for byte, so with another case of a drive letter or folder name they are not found.
 - A history file that exists but can't be read (not a regular file, a link, permission) is `history_unreadable` at scan level; Swift skipped it silently. Files are opened without following links and non-blocking on Unix. A history folder that doesn't exist is no problem, and an author not found is `author: null` with no problem.
 - `find_author` returns the problems with the author, and `HistorySources` takes bb's search as a closure (tests inject it, as Swift's tests do) instead of a path; `HistorySources::live` reads only the standard locations under the home folder.
+
+## Output (`output/`, `commands.rs`; design rule 11 and the JSON contract)
+
+No problem codes are added. `scan --json` is described in `cli/docs/json-schema-v1.md`; the golden
+file `tests/golden/scan-v1.json` is checked by `output::scan_json_matches_golden_shape` and decoded
+by Swift's `CLIGoldenTests.testCLIGoldenScanDecodes`. Rebuild it with
+`AFTERSWEEP_UPDATE_GOLDEN=1 cargo test --test output scan_json_matches_golden_shape` (it holds
+placeholders only: `<HOME>`, size `0`, time `1970-01-01T00:00:00Z`, `<HEAD>`).
+
+- Text output escapes every path (`paths::display`, one-to-one), value (`output::text::shown`: `\`
+  doubled, control and formatting characters as `\u{1b}`) and sentence (`output::text::prose`:
+  control characters as `\u{1b}`) and cuts each to 300 characters with `…` (`UntrustedText.line`).
+  Swift's `line` turns control characters into spaces; here they are shown visibly (design rule 11).
+- Group totals leave out items inside another listed item (`model::enclosing`), whose bytes that
+  item's size counts; JSON says so with `total_excludes_nested: true` and gives `total_bytes: null`
+  when a size is unknown (`known_bytes` is the sum of the known ones).
+- Every item has `removable: false` (stage 1) and `needs_person` (`Leftover::needs_person`).
+- `aftersweep conversation <path>`: as Swift's "Open Original Conversation", the commands go to the
+  item's main checkout, or the home folder when it has none, then run `codex resume <id>`,
+  `claude --resume <id>` or `bb thread show <id>` (the id checked again). The `cd` is POSIX
+  single-quoted (Swift's `shellQuote`) on Unix and `Set-Location -LiteralPath '…'` on Windows (`'`
+  and `‘ ’ ‚ ‛` doubled); none is printed for a folder whose name isn't Unicode or holds a control
+  character (stderr names the folder instead). Exit 1 for a path that isn't a listed leftover, no
+  author, or an author from a marker only.
+- The binary takes the home folder from `HOME` (Unix) or `USERPROFILE` (Windows); git not found is
+  exit 1. Tests run the binary only where no item is listed (so the system's process list is never
+  asked); everything else runs in-process with a fake process list.

@@ -11,7 +11,7 @@ use crate::clock::Clock;
 use crate::git::{Git, GitOutput, TOO_OLD};
 use crate::inuse::{self, ProcessDirs};
 use crate::location::{self, LocationEnv};
-use crate::model::{Group, InUse, Kind, Leftover, Problem, Protected, Scan, codes};
+use crate::model::{Group, InUse, Kind, Leftover, Problem, Protected, Scan, codes, enclosing};
 use crate::paths::{self, Identity, SizeResult};
 use crate::protect::{self, ProjectDataGuard};
 use roots::{GitMarker, by_bytes, git_marker, is_standard_home_folder, join_rel, visible_children};
@@ -183,9 +183,14 @@ impl Detector {
         for problem in ctx.authors.problems() {
             ctx.problems.add(problem);
         }
+        let nested: Vec<bool> = found
+            .iter()
+            .map(|item| enclosing(&item.path, found.iter().map(|i| i.path.as_path())).is_some())
+            .collect();
         let mut groups: Vec<Group> = Vec::new();
-        for item in found {
-            let total = item.size.unwrap_or(0);
+        for (item, nested) in found.into_iter().zip(nested) {
+            // A nested item's bytes are already in the size of the item holding it.
+            let total = if nested { 0 } else { item.size.unwrap_or(0) };
             let same_project = |g: &&mut Group| match (&g.project, &item.project) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a == b || same(a, b),

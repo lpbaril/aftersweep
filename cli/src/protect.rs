@@ -835,7 +835,7 @@ pub(crate) struct Verdict {
 
 /// The problem codes that refuse a candidate. `cannot_check` is not one: an item whose check
 /// couldn't finish stays listed and needs a person (Ruling R19b).
-const REFUSING: [&str; 4] = [
+pub const REFUSING: [&str; 4] = [
     codes::PROTECTED_DATA,
     codes::NESTED_REPOSITORY,
     codes::SUBMODULE,

@@ -206,7 +206,9 @@ pub struct Leftover {
 }
 
 /// Leftovers that belong to one main checkout (`project`), or to none (`None`: the home folder
-/// group). `items` are sorted by path; `total` is the sum of the sizes that are known.
+/// group). `items` are sorted by path; `total` is the sum of the sizes that are known, leaving out
+/// items inside another listed item (of any group: see [`enclosing`]), whose bytes that item's size
+/// already counts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Group {
     #[serde(serialize_with = "lossless::opt_path")]
@@ -279,6 +281,29 @@ impl Leftover {
     pub fn has_problem(&self, code: &str) -> bool {
         self.problems.iter().any(|p| p.code == code)
     }
+
+    /// True when a person must look before this item could go: it has any problem, something may
+    /// be working in it (`in_use` is not `No`), or it holds (or may hold) work: unpushed commits,
+    /// uncommitted files, stashes or other ignored files, unknown or not none. Stage 1 never calls
+    /// anything safe to remove; stage 2 builds on this.
+    pub fn needs_person(&self) -> bool {
+        !self.problems.is_empty()
+            || self.in_use != InUse::No
+            || self.unpushed != Some(0)
+            || self.has_stash != Some(false)
+            || !self.dirty.as_ref().is_some_and(Vec::is_empty)
+            || !self.ignored_other.as_ref().is_some_and(Vec::is_empty)
+    }
+}
+
+/// The nearest of `listed` that `path` is strictly inside, by path components (the scan's paths
+/// have their links resolved). An item inside another listed item is counted in that item's size,
+/// so totals leave it out.
+pub fn enclosing<'a>(path: &Path, listed: impl IntoIterator<Item = &'a Path>) -> Option<&'a Path> {
+    listed
+        .into_iter()
+        .filter(|outer| *outer != path && path.starts_with(outer))
+        .max_by_key(|outer| outer.components().count())
 }
 
 /// Paths as [`paths::lossless`] for serde's `serialize_with`: never an error on non-UTF-8.

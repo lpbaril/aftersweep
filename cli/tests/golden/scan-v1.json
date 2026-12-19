@@ -1,0 +1,225 @@
+{
+  "groups": [
+    {
+      "item_count": 1,
+      "items": [
+        {
+          "author": null,
+          "branch": "task-1",
+          "detached": false,
+          "dirty": {
+            "count": 0,
+            "paths": [],
+            "truncated": false
+          },
+          "has_stash": false,
+          "head": "<HEAD>",
+          "ignored_other": {
+            "count": 0,
+            "paths": [],
+            "truncated": false
+          },
+          "in_use": {
+            "state": "no"
+          },
+          "inside": null,
+          "kind": "worktree",
+          "location": {
+            "kind": "local"
+          },
+          "markers": [],
+          "modified": "1970-01-01T00:00:00Z",
+          "needs_person": true,
+          "path": {
+            "display": "<HOME>/code/app/.worktrees/task-1",
+            "path": {
+              "utf8": "<HOME>/code/app/.worktrees/task-1"
+            }
+          },
+          "problems": [],
+          "project": {
+            "display": "<HOME>/code/app",
+            "path": {
+              "utf8": "<HOME>/code/app"
+            }
+          },
+          "removable": false,
+          "size_bytes": 0,
+          "unpushed": 1
+        }
+      ],
+      "known_bytes": 0,
+      "project": {
+        "display": "<HOME>/code/app",
+        "path": {
+          "utf8": "<HOME>/code/app"
+        }
+      },
+      "sizes_unknown": 0,
+      "total_bytes": 0,
+      "total_excludes_nested": true
+    },
+    {
+      "item_count": 1,
+      "items": [
+        {
+          "author": {
+            "agent": "bb",
+            "agent_name": "bb",
+            "conversation_id": null,
+            "matched": false
+          },
+          "branch": null,
+          "detached": false,
+          "dirty": {
+            "count": 1,
+            "paths": [
+              {
+                "display": ".bb-env-setup.sh",
+                "path": {
+                  "utf8": ".bb-env-setup.sh"
+                }
+              }
+            ],
+            "truncated": false
+          },
+          "has_stash": false,
+          "head": null,
+          "ignored_other": {
+            "count": 0,
+            "paths": [],
+            "truncated": false
+          },
+          "in_use": {
+            "state": "no"
+          },
+          "inside": null,
+          "kind": "task_folder",
+          "location": {
+            "kind": "local"
+          },
+          "markers": [
+            "bb"
+          ],
+          "modified": "1970-01-01T00:00:00Z",
+          "needs_person": true,
+          "path": {
+            "display": "<HOME>/tkt155-w20261208-d25",
+            "path": {
+              "utf8": "<HOME>/tkt155-w20261208-d25"
+            }
+          },
+          "problems": [],
+          "project": null,
+          "removable": false,
+          "size_bytes": 0,
+          "unpushed": 0
+        }
+      ],
+      "known_bytes": 0,
+      "project": null,
+      "sizes_unknown": 0,
+      "total_bytes": 0,
+      "total_excludes_nested": true
+    }
+  ],
+  "problems": [],
+  "protected": {
+    "named_only": [
+      {
+        "named_in": [
+          {
+            "display": "<HOME>/code/app/README.md",
+            "path": {
+              "utf8": "<HOME>/code/app/README.md"
+            }
+          }
+        ],
+        "path": {
+          "display": "<HOME>/datasets/eval",
+          "path": {
+            "utf8": "<HOME>/datasets/eval"
+          }
+        }
+      }
+    ],
+    "refused": [
+      {
+        "item": {
+          "author": null,
+          "branch": null,
+          "detached": false,
+          "dirty": {
+            "count": 0,
+            "paths": [],
+            "truncated": false
+          },
+          "has_stash": false,
+          "head": null,
+          "ignored_other": {
+            "count": 0,
+            "paths": [],
+            "truncated": false
+          },
+          "in_use": {
+            "state": "unknown",
+            "why": "not checked: design rule 6 refuses it"
+          },
+          "inside": null,
+          "kind": "task_folder",
+          "location": {
+            "kind": "local"
+          },
+          "markers": [],
+          "modified": "1970-01-01T00:00:00Z",
+          "needs_person": true,
+          "path": {
+            "display": "<HOME>/tkt200-w20261201-d1",
+            "path": {
+              "utf8": "<HOME>/tkt200-w20261201-d1"
+            }
+          },
+          "problems": [
+            {
+              "code": "protected_data",
+              "text": "a project's own files name it, something in it or a folder holding it as data (<HOME>/code/app/README.md); it is kept"
+            }
+          ],
+          "project": null,
+          "removable": false,
+          "size_bytes": 0,
+          "unpushed": 0
+        },
+        "named": [
+          {
+            "display": "<HOME>/tkt200-w20261201-d1",
+            "path": {
+              "utf8": "<HOME>/tkt200-w20261201-d1"
+            }
+          }
+        ],
+        "named_in": [
+          {
+            "display": "<HOME>/code/app/README.md",
+            "path": {
+              "utf8": "<HOME>/code/app/README.md"
+            }
+          }
+        ],
+        "path": {
+          "display": "<HOME>/tkt200-w20261201-d1",
+          "path": {
+            "utf8": "<HOME>/tkt200-w20261201-d1"
+          }
+        },
+        "reasons": [
+          {
+            "code": "protected_data",
+            "text": "a project's own files name it, something in it or a folder holding it as data (<HOME>/code/app/README.md); it is kept"
+          }
+        ]
+      }
+    ]
+  },
+  "schema": 1
+}
