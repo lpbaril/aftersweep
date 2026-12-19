@@ -49,7 +49,7 @@ pub enum ProcessDirs {
 }
 
 /// At most this many readings of one `lsof` name are tried (each `^` that may stand for a control
-/// character doubles them); a name with more can't be read back.
+/// character starts another); a name with more can't be read back.
 const MAX_LSOF_READINGS: usize = 64;
 
 /// The working folders of this user's processes on this system, plus scan-level problems for
@@ -125,60 +125,67 @@ pub fn lsof_dirs(lsof: &Path, timeout: Duration) -> ProcessDirs {
     }
 }
 
-/// The names one `lsof` name can stand for. lsof prints `\\` for `\`, `\n`, `\t`, `\r`, `\b`
-/// and `\f` for those characters, `\xNN` for other bytes it won't print (with `LC_ALL=C`, every
-/// byte from 0x80), and `^@` to `^_` and `^?` for the other control characters, but a literal `^`
-/// as itself: so `^A` is either a control character or the two characters, and both readings are
-/// given. `None` when the text holds an escape lsof doesn't write, or too many `^`.
+/// The names one `lsof` name can stand for. lsof (with `LC_ALL=C`) prints `\\` for `\`, `\n`,
+/// `\t`, `\r`, `\b` and `\f` for those characters, `\xNN` for every other byte it won't print
+/// (from 0x80, and 0x7f), and `^@` to `^_` for the other control characters, but a literal `^` as
+/// itself. So `^c` is either a control character (and decoding goes on after `c`) or a literal
+/// `^` (and decoding goes on at `c`, which may start an escape: `^\\` is `^` and `\`). Every
+/// reading is followed to the end; one that meets an escape lsof doesn't write is not a reading.
+/// `None` when no reading is left, or there would be more than [`MAX_LSOF_READINGS`].
 fn lsof_readings(text: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut readings: Vec<Vec<u8>> = vec![Vec::new()];
-    let mut i = 0;
-    while i < text.len() {
-        match text[i] {
-            b'\\' => {
-                let (byte, used) = match *text.get(i + 1)? {
-                    b'\\' => (b'\\', 2),
-                    b'n' => (b'\n', 2),
-                    b't' => (b'\t', 2),
-                    b'r' => (b'\r', 2),
-                    b'b' => (0x08, 2),
-                    b'f' => (0x0c, 2),
-                    b'x' => {
-                        let hex = std::str::from_utf8(text.get(i + 2..i + 4)?).ok()?;
-                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return None;
-                        }
-                        (u8::from_str_radix(hex, 16).ok()?, 4)
-                    }
-                    _ => return None,
-                };
-                readings.iter_mut().for_each(|r| r.push(byte));
-                i += used;
-            }
-            b'^' if text
-                .get(i + 1)
-                .is_some_and(|c| (b'@'..=b'_').contains(c) || *c == b'?') =>
-            {
-                let c = text[i + 1];
-                if readings.len() * 2 > MAX_LSOF_READINGS {
-                    return None;
+    let mut readings = Vec::new();
+    let mut started = 1;
+    let mut pending: Vec<(usize, Vec<u8>)> = vec![(0, Vec::new())];
+    'reading: while let Some((mut i, mut bytes)) = pending.pop() {
+        while i < text.len() {
+            match text[i] {
+                b'\\' => {
+                    let escaped = match text.get(i + 1) {
+                        Some(b'\\') => Some((b'\\', 2)),
+                        Some(b'n') => Some((b'\n', 2)),
+                        Some(b't') => Some((b'\t', 2)),
+                        Some(b'r') => Some((b'\r', 2)),
+                        Some(b'b') => Some((0x08, 2)),
+                        Some(b'f') => Some((0x0c, 2)),
+                        Some(b'x') => text
+                            .get(i + 2..i + 4)
+                            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                            .and_then(|hex| std::str::from_utf8(hex).ok())
+                            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                            .map(|byte| (byte, 4)),
+                        _ => None,
+                    };
+                    let Some((byte, used)) = escaped else {
+                        // lsof never writes this: not a reading.
+                        continue 'reading;
+                    };
+                    bytes.push(byte);
+                    i += used;
                 }
-                let control = if c == b'?' { 0x7f } else { c - 0x40 };
-                let mut more = readings.clone();
-                readings
-                    .iter_mut()
-                    .for_each(|r| r.extend_from_slice(&[b'^', c]));
-                more.iter_mut().for_each(|r| r.push(control));
-                readings.extend(more);
-                i += 2;
-            }
-            byte => {
-                readings.iter_mut().for_each(|r| r.push(byte));
-                i += 1;
+                b'^' if text.get(i + 1).is_some_and(|c| (b'@'..=b'_').contains(c)) => {
+                    started += 1;
+                    if started > MAX_LSOF_READINGS {
+                        return None;
+                    }
+                    let mut control = bytes.clone();
+                    control.push(text[i + 1] - 0x40);
+                    pending.push((i + 2, control));
+                    bytes.push(b'^');
+                    i += 1;
+                }
+                byte => {
+                    bytes.push(byte);
+                    i += 1;
+                }
             }
         }
+        readings.push(bytes);
     }
-    Some(readings)
+    if readings.is_empty() {
+        None
+    } else {
+        Some(readings)
+    }
 }
 
 /// The working folders of the processes `uid` owns, from a `/proc`-like folder (`proc_root` is
@@ -497,6 +504,17 @@ impl Walk {
         }
     }
 
+    /// True for a folder that is not a link or reparse point; one that can't be told is missed.
+    fn can_enter(&mut self, dir: &Path) -> bool {
+        match paths::is_link_or_reparse(dir) {
+            Ok(link) => !link,
+            Err(e) => {
+                self.miss(format!("{} ({e})", paths::display(dir)));
+                false
+            }
+        }
+    }
+
     /// The first recently changed entry found, if any.
     fn find_recent(&mut self, path: &Path) -> Option<PathBuf> {
         let root = match fs::symlink_metadata(path) {
@@ -509,7 +527,7 @@ impl Walk {
         if self.recent(path, &root) {
             return Some(path.to_path_buf());
         }
-        if !root.is_dir() || paths::is_link_or_reparse(path).unwrap_or(true) {
+        if !root.is_dir() || !self.can_enter(path) {
             return None;
         }
         let volume = volume_of(&root);
@@ -564,7 +582,7 @@ impl Walk {
                 if self.recent(&child, &meta) {
                     return Some(child);
                 }
-                if meta.is_dir() && !paths::is_link_or_reparse(&child).unwrap_or(true) {
+                if meta.is_dir() && self.can_enter(&child) {
                     if volume_of(&meta) == volume {
                         pending.push(child);
                     } else {

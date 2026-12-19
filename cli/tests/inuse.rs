@@ -434,11 +434,20 @@ fn lsof_escaped_names_are_read_back() {
         name
     };
     // How lsof prints each name with LC_ALL=C (checked against /usr/sbin/lsof on macOS).
-    let cases: [(&[u8], &[u8]); 4] = [
+    let cases: [(&[u8], &[u8]); 11] = [
         (b"caf\xc3\xa9", br"caf\xc3\xa9/src"),
         (br"back\slash", br"back\\slash"),
         (b"new\nline", br"new\nline/src"),
         (b"tab\tbed", br"tab\tbed"),
+        (b"cr\ry", br"cr\ry"),
+        (b"bs\x08y", br"bs\by"),
+        (b"ff\x0cy", br"ff\fy"),
+        (b"del\x7fy", br"del\x7fy"),
+        // `^` then a backslash: lsof doubles the backslash, so `^\\n` is `^`, `\`, `n`...
+        (br"x^\ny", br"x^\\ny"),
+        // ...and `^\` alone is 0x1c, `^[` escape.
+        (b"fs\x1cy", br"fs^\y"),
+        (b"es\x1by", br"es^[y"),
     ];
     for (real, printed) in cases {
         let item = make(real);
@@ -454,6 +463,9 @@ fn lsof_escaped_names_are_read_back() {
     assert!(is_yes(&in_use(&control, &dirs, &clock, None)), "{dirs:?}");
     assert!(is_yes(&in_use(&caret, &dirs, &clock, None)), "{dirs:?}");
     assert_eq!(in_use(&other, &dirs, &clock, None), InUse::No);
+    // Too many `^` to try every reading: not known.
+    let dirs = fake_lsof(bin.path(), &[&at(b"m^Am^Am^Am^Am^Am^Am^A")]);
+    assert!(matches!(dirs, ProcessDirs::Partial { .. }), "{dirs:?}");
     // An escape lsof doesn't write: the folder can't be known, so no item is idle...
     let dirs = fake_lsof(bin.path(), &[&at(br"odd\qname")]);
     assert!(matches!(dirs, ProcessDirs::Partial { .. }), "{dirs:?}");
