@@ -127,11 +127,12 @@ pub fn lsof_dirs(lsof: &Path, timeout: Duration) -> ProcessDirs {
 
 /// The names one `lsof` name can stand for. lsof (with `LC_ALL=C`) prints `\\` for `\`, `\n`,
 /// `\t`, `\r`, `\b` and `\f` for those characters, `\xNN` for every other byte it won't print
-/// (from 0x80, and 0x7f), and `^@` to `^_` for the other control characters, but a literal `^` as
-/// itself. So `^c` is either a control character (and decoding goes on after `c`) or a literal
-/// `^` (and decoding goes on at `c`, which may start an escape: `^\\` is `^` and `\`). Every
-/// reading is followed to the end; one that meets an escape lsof doesn't write is not a reading.
-/// `None` when no reading is left, or there would be more than [`MAX_LSOF_READINGS`].
+/// (0x7f, and from 0x80 but 0xff), `^@` to `^_` for the other control characters and `^?` for 0xff
+/// (`safepup` in lsof's `lib/misc.c`), but a literal `^` as itself. So `^c` is either that byte
+/// (and decoding goes on after `c`) or a literal `^` (and decoding goes on at `c`, which may start
+/// an escape: `^\\` is `^` and `\`). Every reading is followed to the end; one that meets an
+/// escape lsof doesn't write is not a reading. `None` when no reading is left, or there would be
+/// more than [`MAX_LSOF_READINGS`].
 fn lsof_readings(text: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut readings = Vec::new();
     let mut started = 1;
@@ -162,13 +163,17 @@ fn lsof_readings(text: &[u8]) -> Option<Vec<Vec<u8>>> {
                     bytes.push(byte);
                     i += used;
                 }
-                b'^' if text.get(i + 1).is_some_and(|c| (b'@'..=b'_').contains(c)) => {
+                b'^' if text
+                    .get(i + 1)
+                    .is_some_and(|c| (b'@'..=b'_').contains(c) || *c == b'?') =>
+                {
                     started += 1;
                     if started > MAX_LSOF_READINGS {
                         return None;
                     }
+                    let c = text[i + 1];
                     let mut control = bytes.clone();
-                    control.push(text[i + 1] - 0x40);
+                    control.push(if c == b'?' { 0xff } else { c - 0x40 });
                     pending.push((i + 2, control));
                     bytes.push(b'^');
                     i += 1;

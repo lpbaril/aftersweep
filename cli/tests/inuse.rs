@@ -463,6 +463,17 @@ fn lsof_escaped_names_are_read_back() {
     assert!(is_yes(&in_use(&control, &dirs, &clock, None)), "{dirs:?}");
     assert!(is_yes(&in_use(&caret, &dirs, &clock, None)), "{dirs:?}");
     assert_eq!(in_use(&other, &dirs, &clock, None), InUse::No);
+    // lsof prints byte 0xff as `^?`: that too is read both ways. (APFS refuses a name that isn't
+    // UTF-8, so the 0xff folder is checked among the readings, not made.)
+    let literal = make(b"ab^?c");
+    let dirs = fake_lsof(bin.path(), &[&at(b"ab^?c")]);
+    let ProcessDirs::Known(readings) = &dirs else {
+        panic!("{dirs:?}");
+    };
+    let read = |name: &[u8]| base.join(OsStr::from_bytes(name));
+    assert_eq!(readings, &[read(b"ab^?c"), read(b"ab\xffc")]);
+    assert!(is_yes(&in_use(&literal, &dirs, &clock, None)), "{dirs:?}");
+    assert_eq!(in_use(&other, &dirs, &clock, None), InUse::No);
     // Too many `^` to try every reading: not known.
     let dirs = fake_lsof(bin.path(), &[&at(b"m^Am^Am^Am^Am^Am^Am^A")]);
     assert!(matches!(dirs, ProcessDirs::Partial { .. }), "{dirs:?}");
