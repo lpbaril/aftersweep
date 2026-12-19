@@ -405,7 +405,7 @@ const INCLUDE_KEYS: &str = "^(include|includeif)\\.";
 
 /// Reads the repository's own config files (never with includes resolved) and its git folders.
 /// An error when they can't be read, and a `worktree_redirected` error when git would describe
-/// another folder than `dir` (see [`redirect_settings`] and [`toplevel_is`]): then every fact is
+/// another folder than `dir` (see [`redirected`] and [`toplevel_is`]): then every fact is
 /// unknown. `block` is set when `status` must not run here: the config includes other files,
 /// defines filter or textconv commands, names other programs git may start, or a git folder has
 /// `info/attributes`. Reading config executes nothing. Any include at all is refused, since its
@@ -459,53 +459,29 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
     if worktree.ok() {
         block.get_or_insert_with(includes_problem);
     }
-    let local = run(
-        git,
-        dir,
-        &["config", "--list", "--local", "--no-includes", "-z"],
-    );
-    if !local.ok() {
-        return Err(unreadable(&local));
+    let config = own_config(git, dir)?;
+    if let Some(problem) = redirected(&config) {
+        return Err(problem);
     }
-    let worktree = run(
-        git,
-        dir,
-        &["config", "--list", "--worktree", "--no-includes", "-z"],
-    );
-    if worktree.status.is_none() {
-        return Err(unreadable(&worktree));
-    }
-    let mut entries = config_entries(&local.out);
+    let OwnConfig {
+        local: mut entries,
+        worktree: own,
+        worktree_config,
+        git_dir,
+        common_dir,
+    } = config;
     let common_storage = entries
         .iter()
         .rfind(|e| e.key.eq_ignore_ascii_case("extensions.refstorage"))
         .map(|e| e.value.as_deref().unwrap_or("").to_ascii_lowercase());
-    // Without `extensions.worktreeConfig`, `--worktree` reads the shared config itself (or fails
-    // with several worktrees); with it (any value not plainly false counts), it reads
-    // `config.worktree`, whose `extensions.*` git ignores.
-    let worktree_config = entries
-        .iter()
-        .rfind(|e| e.key.eq_ignore_ascii_case("extensions.worktreeconfig"))
-        .is_some_and(|e| {
-            !matches!(
-                e.value.as_deref().map(str::to_ascii_lowercase).as_deref(),
-                Some("false" | "no" | "off" | "0" | "")
-            )
-        });
-    let mut worktree_extension = None;
-    if worktree.ok() {
-        let own = config_entries(&worktree.out);
-        if worktree_config {
-            worktree_extension = own
-                .iter()
-                .find(|e| e.key.to_ascii_lowercase().starts_with("extensions."))
-                .map(|e| e.key.clone());
-        }
-        entries.extend(own);
-    }
-    if let Some(problem) = redirect_settings(&entries) {
-        return Err(problem);
-    }
+    let worktree_extension = if worktree_config {
+        own.iter()
+            .find(|e| e.key.to_ascii_lowercase().starts_with("extensions."))
+            .map(|e| e.key.clone())
+    } else {
+        None
+    };
+    entries.extend(own);
     if block.is_none() {
         block = config_programs(&entries).err();
     }
@@ -514,26 +490,7 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
 
     // `--attr-source` keeps `.gitattributes` out, but git always reads `info/attributes` in the
     // git folders.
-    let out = run(
-        git,
-        dir,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-        ],
-    );
-    let lines: Vec<&[u8]> = out
-        .out
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .collect();
-    if !out.ok() || lines.len() != 2 {
-        return Err(unreadable(&out));
-    }
-    let dirs: Vec<PathBuf> = lines.iter().map(|l| path_from_git(l)).collect();
-    for d in &dirs {
+    for d in [&git_dir, &common_dir] {
         let file = d.join("info").join("attributes");
         match std::fs::symlink_metadata(&file) {
             // An empty regular file selects nothing.
@@ -563,21 +520,6 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
             hidden = info_exclude(&d.join("info").join("exclude"));
         }
     }
-    let mut dirs = dirs.into_iter();
-    let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
-        return Err(unreadable(&out));
-    };
-    // With the extension on, git reads `<git folder>/config.worktree` and fails when that file is
-    // missing, which means no entries. Any other failure is not "none".
-    if worktree_config && !worktree.ok() {
-        let missing = matches!(
-            std::fs::symlink_metadata(git_dir.join("config.worktree")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        );
-        if !missing {
-            return Err(unreadable(&worktree));
-        }
-    }
     // Whatever the config says, git itself must name this folder as the one it reads.
     toplevel_is(git, dir)?;
     let ref_storage = ref_storage(git, dir, &common_dir, common_storage.as_deref());
@@ -590,6 +532,143 @@ fn repo_info(git: &Git, dir: &Path) -> Result<RepoInfo, Problem> {
         block,
         hidden,
     })
+}
+
+/// The checkout's own config files as git lists them (never with includes resolved), and its git
+/// folders. See [`own_config`].
+struct OwnConfig {
+    /// `config --list --local`: the repository's shared `config`.
+    local: Vec<ConfigEntry>,
+    /// `config --list --worktree`: with `extensions.worktreeConfig` on, this checkout's own
+    /// `config.worktree`; without it, the shared config again (or nothing, when git refuses).
+    worktree: Vec<ConfigEntry>,
+    /// Whether `extensions.worktreeConfig` is on (any value not plainly false).
+    worktree_config: bool,
+    /// The checkout's own git folder.
+    git_dir: PathBuf,
+    /// The repository's shared git folder (the same as `git_dir` in a main checkout or clone).
+    common_dir: PathBuf,
+}
+
+impl OwnConfig {
+    /// A linked worktree: its git folder is not the shared one.
+    fn linked(&self) -> bool {
+        // Unknown counts as not linked, which checks more.
+        self.git_dir != self.common_dir
+            && !paths::same_path(&self.git_dir, &self.common_dir).unwrap_or(true)
+    }
+}
+
+/// Reads [`OwnConfig`] for the checkout at `dir`: `config_unreadable` when git can't list it or
+/// name the git folders. Reading config executes nothing.
+fn own_config(git: &Git, dir: &Path) -> Result<OwnConfig, Problem> {
+    let unreadable = |out: &GitOutput| {
+        let why = git_failed("reading the repository config", out).text;
+        Problem::new(codes::CONFIG_UNREADABLE, format!("{why}; not inspected"))
+    };
+    let local = run(
+        git,
+        dir,
+        &["config", "--list", "--local", "--no-includes", "-z"],
+    );
+    if !local.ok() {
+        return Err(unreadable(&local));
+    }
+    // `--worktree` fails when the repo has several worktrees and no worktree config: that just
+    // means none. A run that didn't finish is not "none".
+    let worktree = run(
+        git,
+        dir,
+        &["config", "--list", "--worktree", "--no-includes", "-z"],
+    );
+    if worktree.status.is_none() {
+        return Err(unreadable(&worktree));
+    }
+    let local_entries = config_entries(&local.out);
+    // Without `extensions.worktreeConfig`, `--worktree` reads the shared config itself (or fails
+    // with several worktrees); with it (any value not plainly false counts), it reads
+    // `config.worktree`, whose `extensions.*` git ignores.
+    let worktree_config = local_entries
+        .iter()
+        .rfind(|e| e.key.eq_ignore_ascii_case("extensions.worktreeconfig"))
+        .is_some_and(|e| {
+            !matches!(
+                e.value.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                Some("false" | "no" | "off" | "0" | "")
+            )
+        });
+    let out = run(
+        git,
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    );
+    let lines: Vec<&[u8]> = out
+        .out
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    let [git_dir, common_dir] = lines.as_slice() else {
+        return Err(unreadable(&out));
+    };
+    if !out.ok() {
+        return Err(unreadable(&out));
+    }
+    let (git_dir, common_dir) = (path_from_git(git_dir), path_from_git(common_dir));
+    // With the extension on, git reads `<git folder>/config.worktree` and fails when that file is
+    // missing, which means no entries. Any other failure is not "none".
+    if worktree_config && !worktree.ok() {
+        let missing = matches!(
+            std::fs::symlink_metadata(git_dir.join("config.worktree")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        if !missing {
+            return Err(unreadable(&worktree));
+        }
+    }
+    Ok(OwnConfig {
+        local: local_entries,
+        worktree: if worktree.ok() {
+            config_entries(&worktree.out)
+        } else {
+            Vec::new()
+        },
+        worktree_config,
+        git_dir,
+        common_dir,
+    })
+}
+
+/// [`redirect_settings`] in the config git applies to this checkout. A main checkout or clone:
+/// its local config and `config.worktree`. A linked worktree: only its own `config.worktree` (with
+/// the extension on); git ignores a shared `core.bare` or `core.worktree` there (the
+/// `git clone --bare` + `git worktree add` layout sets `core.bare = true` in the shared config),
+/// and [`toplevel_is`] still catches any git that does honour them.
+fn redirected(config: &OwnConfig) -> Option<Problem> {
+    if !config.linked() {
+        let all: Vec<&ConfigEntry> = config.local.iter().chain(&config.worktree).collect();
+        return redirect_settings(&all);
+    }
+    if config.worktree_config {
+        return redirect_settings(&config.worktree.iter().collect::<Vec<_>>());
+    }
+    None
+}
+
+/// Whether git reads the checkout at `dir` itself, before anything trusts git's answers about its
+/// files (`status`, `ls-files`, `check-ignore`): no redirecting setting in its own config (see
+/// [`redirected`]) and `rev-parse --show-toplevel` names `dir` ([`toplevel_is`]). The error is
+/// `worktree_redirected`, or `config_unreadable` / `git_failed` when git can't say.
+pub(super) fn checkout_reads_itself(git: &Git, dir: &Path) -> Result<(), Problem> {
+    let config = own_config(git, dir)?;
+    if let Some(problem) = redirected(&config) {
+        return Err(problem);
+    }
+    toplevel_is(git, dir)
 }
 
 /// R16e: whether refs are kept in a reftable, from git and the disk, never from config git
@@ -706,9 +785,9 @@ fn configured_remotes(entries: &[ConfigEntry]) -> Vec<String> {
 /// value), or `core.bare` whose last value is not plainly false (a bare key is true), in the
 /// repository's local config or the worktree's own `config.worktree`. `status` and `ls-files` would
 /// then describe that other folder, so a checkout full of work could read as clean.
-fn redirect_settings(entries: &[ConfigEntry]) -> Option<Problem> {
+fn redirect_settings(entries: &[&ConfigEntry]) -> Option<Problem> {
     let key_is = |e: &&ConfigEntry, key: &str| e.key.eq_ignore_ascii_case(key);
-    let setting = if entries.iter().any(|e| key_is(&e, "core.worktree")) {
+    let setting = if entries.iter().any(|e| key_is(e, "core.worktree")) {
         "core.worktree"
     } else if entries
         .iter()
@@ -1055,26 +1134,18 @@ fn uncommitted(git: &Git, dir: &Path, f: &mut WorkFacts) -> Result<(), TimedOut>
         ));
     }
 
-    // Folders git reports as wholly ignored and named like build output: they, and whatever git
-    // also lists inside them (it does, below a folder whose own `.gitignore` ignores it all, as a
-    // tool cache's does), are left out. Nothing else is.
-    let rebuildable: Vec<&[u8]> = ignored
-        .iter()
-        .copied()
-        .filter(|p| is_rebuildable(p))
-        .collect();
+    // Build output and tool caches git reports as wholly ignored (see [`regenerable_folders`]):
+    // they, and whatever git also lists inside a tool cache, are left out. Nothing else is.
+    let regenerable = regenerable_folders(&ignored, dir);
     f.ignored_other = Some(
         ignored
             .iter()
-            .filter(|p| !rebuildable.iter().any(|folder| p.starts_with(folder)))
-            .map(|p| {
-                (
-                    p.ends_with(b"/"),
-                    path_from_git(p.strip_suffix(b"/").unwrap_or(p)),
-                )
+            .filter(|p| !regenerable.iter().any(|folder| p.starts_with(folder)))
+            .filter(|p| match p.strip_suffix(b"/") {
+                Some(folder) => holds_more_than_build_output(dir, folder, &regenerable),
+                None => true,
             })
-            .filter(|(folder, p)| !folder || holds_more_than_build_output(&dir.join(p)))
-            .map(|(_, p)| p)
+            .map(|p| path_from_git(p.strip_suffix(b"/").unwrap_or(p)))
             .collect(),
     );
     f.dirty = Some(dirty);
@@ -1116,26 +1187,49 @@ fn line_endings_only(
     Ok(blobs[0] == blobs[1] && blobs[0] == normalise_crlf(&work))
 }
 
-/// True for an ignored entry that is known build output or a tool cache (design rule 3): a folder
-/// git reports as wholly ignored (`ls-files --directory` prints it with a trailing `/`) whose own
-/// name is one of those. A file git lists by name outside such a folder is never dropped, wherever
-/// it is: git lists it alone because its folder is not wholly ignored (`build/prod.env` next to a
-/// tracked `build/Makefile`), and design rule 3 keeps every such file like uncommitted work.
-fn is_rebuildable(entry: &[u8]) -> bool {
-    let Some(folder) = entry.strip_suffix(b"/") else {
-        return false;
-    };
-    let name = folder.rsplit(|b| *b == b'/').next().unwrap_or(folder);
-    is_rebuildable_name(name)
+/// The entries of `ignored` (`ls-files --others --ignored --directory`, relative to `dir`) that
+/// are known build output or a tool cache (design rule 3): a folder (printed with a trailing `/`)
+/// whose own name is one of those, and either
+/// - git lists nothing inside it: an ignore rule excludes the folder itself (`node_modules/`,
+///   `target`, `/build`), so git never looked in; or
+/// - it is a tool cache holding the exact `.gitignore` that tool writes (see
+///   [`is_standard_tool_cache_ignore`]): that file ignores everything in the folder, so git lists
+///   the folder and its contents, all the tool's.
+///
+/// A folder git lists the contents of for any other reason (an untracked `build/` whose files are
+/// all ignored by name patterns like `*.env`, or a `dist/.gitignore` of `*`) is not: each of its
+/// files is listed like uncommitted work. Order of git's output doesn't matter. A file git lists
+/// by name (`build/prod.env` next to a tracked `build/Makefile`) is never one of these.
+fn regenerable_folders<'a>(ignored: &[&'a [u8]], dir: &Path) -> Vec<&'a [u8]> {
+    ignored
+        .iter()
+        .copied()
+        .filter(|entry| {
+            let Some(folder) = entry.strip_suffix(b"/") else {
+                return false;
+            };
+            let name = folder.rsplit(|b| *b == b'/').next().unwrap_or(folder);
+            if !is_rebuildable_name(name) {
+                return false;
+            }
+            let lists_inside = ignored
+                .iter()
+                .any(|other| other.len() > entry.len() && other.starts_with(entry));
+            !lists_inside || is_standard_tool_cache_ignore(&[*entry, b".gitignore"].concat(), dir)
+        })
+        .collect()
 }
 
-/// For a folder git lists as wholly ignored: true when it holds anything but folders named like
-/// build output or tool caches (and empty folders). Links count as something; a folder that can't
-/// be read counts as holding something. Stops at the first thing found.
-fn holds_more_than_build_output(folder: &Path) -> bool {
-    let mut pending = vec![folder.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+/// For `folder` (relative to `dir`, as git prints it without the `/`), which git lists as wholly
+/// ignored but is not itself regenerable: true when it holds anything but empty folders and the
+/// folders git listed as regenerable (`regenerable`, from [`regenerable_folders`]). A folder named
+/// like build output that git did not list as such counts as something: git never judged it.
+/// Links count as something; a folder that can't be read counts as holding something. Stops at
+/// the first thing found.
+fn holds_more_than_build_output(dir: &Path, folder: &[u8], regenerable: &[&[u8]]) -> bool {
+    let mut pending = vec![(dir.join(path_from_git(folder)), folder.to_vec())];
+    while let Some((path, rel)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
             return true;
         };
         for entry in entries {
@@ -1148,8 +1242,10 @@ fn holds_more_than_build_output(folder: &Path) -> bool {
             if !kind.is_dir() || paths::is_link_or_reparse(&entry.path()).unwrap_or(true) {
                 return true;
             }
-            if !is_rebuildable(&[entry.file_name().as_encoded_bytes(), b"/"].concat()) {
-                pending.push(entry.path());
+            let sub = [&rel[..], b"/", entry.file_name().as_encoded_bytes()].concat();
+            let listed = [&sub[..], b"/"].concat();
+            if !regenerable.contains(&listed.as_slice()) {
+                pending.push((entry.path(), sub));
             }
         }
     }

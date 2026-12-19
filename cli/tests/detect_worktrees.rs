@@ -1155,3 +1155,56 @@ fn external_diff_in_config_is_refused() {
     assert!(item.has_problem("config_commands"), "{:?}", item.problems);
     assert_eq!(item.dirty, None);
 }
+
+/// The `git clone --bare` + `git worktree add` layout: the shared config says `core.bare = true`,
+/// which git ignores in a linked worktree, so the worktree reads itself and its work is listed.
+#[test]
+fn worktree_of_a_bare_repository_is_inspected() {
+    let fake = FakeHome::new();
+    let source = fake.repo("source");
+    let bare = fake.root().join("proj.git");
+    fake.git(
+        &fake.root(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            source.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        fake.git_stdout(&bare, &["config", "--local", "core.bare"]),
+        "true"
+    );
+    let wt = fake.home().join("wt");
+    fake.git(
+        &bare,
+        &["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()],
+    );
+    fs::write(wt.join("unsaved.txt"), "only copy\n").unwrap();
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        !item
+            .problems
+            .iter()
+            .any(|p| p.code == "worktree_redirected"),
+        "{:?}",
+        item.problems
+    );
+    assert_eq!(item.dirty, Some(paths(&["unsaved.txt"])), "{item:#?}");
+    assert_eq!(item.ignored_other, Some(vec![]), "{item:#?}");
+
+    // Its own `config.worktree` still counts.
+    fake.git(&bare, &["config", "extensions.worktreeConfig", "true"]);
+    fake.git(&wt, &["config", "--worktree", "core.bare", "true"]);
+    let item = inspect_worktree(&git(), &wt);
+    assert!(
+        item.problems
+            .iter()
+            .any(|p| p.code == "worktree_redirected"),
+        "{:?}",
+        item.problems
+    );
+    assert_eq!(item.dirty, None);
+}

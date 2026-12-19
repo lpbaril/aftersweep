@@ -1,6 +1,7 @@
 //! Ignored build output in idle main checkouts (port of `regenerableItem` and `repoIdleSince` in
 //! `AgentLeftovers.swift`; design rule 3).
 
+use super::dirty::checkout_reads_itself;
 use super::worktrees::blank;
 use super::{
     Context, Detector, REGENERABLE_NAMES, git_failed, is_regenerable_name, older_than,
@@ -21,8 +22,9 @@ impl Detector {
     /// The folder `path` directly inside the main checkout `repo`, when it is named like build
     /// output (exactly), the checkout hasn't changed for 30 days, and git's ignore rules ignore
     /// it. A folder that also holds files git tracks is listed with `tracked_in_build_output`: it
-    /// needs a person. When git can't answer, or the checkout's change time can't be read, the
-    /// folder is not listed and the scan has a problem.
+    /// needs a person. When git can't answer, git would read another folder as the checkout
+    /// (`worktree_redirected`), or the checkout's change time can't be read, the folder is not
+    /// listed and the scan has a problem.
     pub(super) fn regenerable_item(
         &self,
         ctx: &Context,
@@ -55,6 +57,13 @@ impl Detector {
             ))
         };
         if let Err(problem) = ctx.finder.gate() {
+            not_checked(problem);
+            return None;
+        }
+        // `check-ignore` and `ls-files` read the ignore rules and index of the folder git takes
+        // as the checkout: one its own config redirects (`core.worktree`, `core.bare`) or that
+        // git doesn't name as itself is not this one, so nothing it says is trusted here.
+        if let Err(problem) = checkout_reads_itself(&self.git, repo) {
             not_checked(problem);
             return None;
         }

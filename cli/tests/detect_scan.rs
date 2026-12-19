@@ -912,3 +912,211 @@ fn history_folder_whose_identity_cannot_be_read_is_a_scan_problem() {
         scan.problems
     );
 }
+
+/// Writes `files` (relative path, contents) under `dir`, making folders as needed.
+fn write_files(dir: &Path, files: &[(&str, &str)]) {
+    for (rel, text) in files {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// The same work in a linked worktree and in a task clone (the two places `work_facts` reads):
+/// `committed` committed and pushed first, `untracked` written after. Each item as `classify`
+/// gives it, with what it was (for messages). The fake homes are returned to keep them alive.
+fn worktree_and_clone(
+    committed: &[(&str, &str)],
+    untracked: &[(&str, &str)],
+) -> Vec<(&'static str, FakeHome, Leftover)> {
+    let mut found = Vec::new();
+    for what in ["linked worktree", "task clone"] {
+        let fake = FakeHome::new();
+        let repo = if what == "task clone" {
+            fake.repo("tkt262-w20261208-d25-checkout")
+        } else {
+            fake.repo("code/app")
+        };
+        if !committed.is_empty() {
+            write_files(&repo, committed);
+            fake.git(&repo, &["add", "-A"]);
+            fake.git(&repo, &["commit", "-q", "-m", "setup"]);
+        }
+        push_to_new_remote(&fake, &repo, "r");
+        let checkout = if what == "task clone" {
+            repo
+        } else {
+            fake.worktree(&repo, "code/app/.worktrees/task-1", None)
+        };
+        write_files(&checkout, untracked);
+        let item = detector(&fake, 8).classify(&checkout).expect("listed");
+        found.push((what, fake, item));
+    }
+    found
+}
+
+#[test]
+fn ignored_file_in_an_untracked_build_folder_is_listed() {
+    for (what, _fake, item) in
+        worktree_and_clone(&[(".gitignore", "*.env\n")], &[("build/prod.env", "S=1\n")])
+    {
+        let listed = item.ignored_other.clone().unwrap_or_default();
+        assert!(
+            listed.contains(&PathBuf::from("build/prod.env")),
+            "{what}: {item:#?}"
+        );
+        assert!(item.needs_person(), "{what}: {item:#?}");
+    }
+}
+
+#[test]
+fn ignored_files_in_an_untracked_node_modules_are_listed() {
+    for (what, _fake, item) in worktree_and_clone(
+        &[(".gitignore", "*.env\n*.log\n")],
+        &[
+            ("node_modules/a.env", "S=1\n"),
+            ("node_modules/b.log", "x\n"),
+        ],
+    ) {
+        let listed = item.ignored_other.clone().unwrap_or_default();
+        for file in ["node_modules/a.env", "node_modules/b.log"] {
+            assert!(listed.contains(&PathBuf::from(file)), "{what}: {item:#?}");
+        }
+        assert!(item.needs_person(), "{what}: {item:#?}");
+    }
+}
+
+#[test]
+fn node_modules_ignored_as_a_folder_is_still_left_out() {
+    for (what, _fake, item) in worktree_and_clone(
+        &[(".gitignore", "node_modules/\n*.env\n")],
+        &[
+            ("node_modules/pkg/index.js", "x\n"),
+            ("node_modules/pkg/.env", "x\n"),
+            ("web/node_modules/b.js", "x\n"),
+        ],
+    ) {
+        assert_eq!(item.ignored_other, Some(vec![]), "{what}: {item:#?}");
+        assert!(item.problems.is_empty(), "{what}: {:?}", item.problems);
+    }
+}
+
+#[test]
+fn files_in_a_self_ignoring_build_folder_are_listed() {
+    for (what, _fake, item) in worktree_and_clone(
+        &[],
+        &[("dist/.gitignore", "*\n"), ("dist/prod.env", "S=1\n")],
+    ) {
+        let listed = item.ignored_other.clone().unwrap_or_default();
+        assert!(
+            listed.contains(&PathBuf::from("dist/prod.env")),
+            "{what}: {item:#?}"
+        );
+        // As before: a .gitignore that ignores itself can hide files.
+        assert!(
+            item.has_problem(codes::GITIGNORE_CHANGED),
+            "{what}: {:?}",
+            item.problems
+        );
+    }
+}
+
+#[test]
+fn tool_cache_is_left_out_only_with_its_own_gitignore() {
+    let ruff = "# Automatically created by ruff.\n*\n";
+    for (what, _fake, item) in worktree_and_clone(
+        &[],
+        &[
+            (".ruff_cache/.gitignore", ruff),
+            (".ruff_cache/CACHEDIR.TAG", "x\n"),
+            (".ruff_cache/0.1/entry", "x\n"),
+        ],
+    ) {
+        assert_eq!(item.ignored_other, Some(vec![]), "{what}: {item:#?}");
+        assert!(item.problems.is_empty(), "{what}: {:?}", item.problems);
+    }
+    // A cache folder whose `.gitignore` is not exactly the tool's: its files are listed.
+    for (what, _fake, item) in worktree_and_clone(
+        &[],
+        &[
+            (".ruff_cache/.gitignore", "# mine\n*\n"),
+            (".ruff_cache/notes.txt", "x\n"),
+        ],
+    ) {
+        let listed = item.ignored_other.clone().unwrap_or_default();
+        assert!(
+            listed.contains(&PathBuf::from(".ruff_cache/notes.txt")),
+            "{what}: {item:#?}"
+        );
+        assert!(item.needs_person(), "{what}: {item:#?}");
+    }
+}
+
+#[test]
+fn ignored_file_in_a_tracked_build_folder_is_listed_in_both_checkouts() {
+    for (what, _fake, item) in worktree_and_clone(
+        &[("build/Makefile", "all:\n"), (".gitignore", "*.env\n")],
+        &[("build/prod.env", "S=1\n")],
+    ) {
+        assert_eq!(
+            item.ignored_other,
+            Some(vec![PathBuf::from("build/prod.env")]),
+            "{what}: {item:#?}"
+        );
+        assert!(item.needs_person(), "{what}");
+    }
+}
+
+#[test]
+fn build_named_folder_inside_an_ignored_folder_is_not_build_output() {
+    // git never looks inside `notes/`, so it never judged `notes/build`: the folder is listed.
+    for (what, _fake, item) in worktree_and_clone(
+        &[(".gitignore", "notes/\n")],
+        &[("notes/build/prod.env", "S=1\n")],
+    ) {
+        assert_eq!(
+            item.ignored_other,
+            Some(vec![PathBuf::from("notes")]),
+            "{what}: {item:#?}"
+        );
+    }
+    // One git lists as regenerable inside a folder whose files are all ignored still counts as
+    // build output.
+    for (what, _fake, item) in worktree_and_clone(
+        &[(".gitignore", "node_modules/\n")],
+        &[("web/node_modules/b.js", "x\n")],
+    ) {
+        assert_eq!(item.ignored_other, Some(vec![]), "{what}: {item:#?}");
+    }
+}
+
+/// A main checkout whose own config points git at another folder: `check-ignore` would read that
+/// folder's `.gitignore`, so the checkout's build folders are not listed, and the scan says why.
+#[test]
+fn main_checkout_whose_config_points_git_elsewhere_lists_no_build_output() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let modules = dir(&repo.join("node_modules"));
+    fs::write(modules.join("notes.txt"), "only copy\n").unwrap();
+    // Not ignored here: not build output.
+    assert!(detector(&fake, 31).scan().groups.is_empty());
+
+    let elsewhere = pristine_elsewhere(&fake);
+    // git reads this `.gitignore` instead (`node_modules/` would match too once the other folder
+    // has a `node_modules` folder).
+    fs::write(elsewhere.join(".gitignore"), "node_modules\n").unwrap();
+    fake.git(
+        &repo,
+        &["config", "core.worktree", elsewhere.to_str().unwrap()],
+    );
+    let scan = detector(&fake, 31).scan();
+    assert!(find(&scan, &modules).is_none(), "{:#?}", scan.groups);
+    let shown = paths::display(&paths::resolve(&modules).unwrap());
+    assert!(
+        scan.problems
+            .iter()
+            .any(|p| p.code == codes::WORKTREE_REDIRECTED && p.text.contains(&shown)),
+        "{:#?}",
+        scan.problems
+    );
+}
