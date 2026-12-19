@@ -823,12 +823,14 @@ const REFUSING: [&str; 4] = [
 
 /// Checks a classified candidate against design rule 6 and adds a problem for each reason it is
 /// refused: data a project's files name (`protected_data`), a repository below its top, in build
-/// output too (`nested_repository`), a `.gitmodules` or gitlink in a worktree or clone
+/// output too (`nested_repository`; the search inside looks at `max_entries` entries at most), a
+/// `.gitmodules` or gitlink in a worktree or clone
 /// (`submodule`), a clone whose git folder serves worktrees outside it (`serves_worktrees`). Each
 /// check that can't finish adds `cannot_check`, which doesn't refuse. `gate` says whether git may
 /// be asked; when it may not, the gitlink check is not run and that is a `cannot_check`.
 pub(crate) fn check_candidate(
     guard: &ProjectDataGuard,
+    max_entries: usize,
     git: &Git,
     gate: Result<(), Problem>,
     item: &mut Leftover,
@@ -860,7 +862,7 @@ pub(crate) fn check_candidate(
         ));
         verdict.named_in.extend(matched.named_in);
     }
-    search_inside(guard, item, &mut verdict);
+    search_inside(guard, max_entries, item, &mut verdict);
     if matches!(item.kind, Kind::Worktree | Kind::TaskClone) {
         submodules(git, gate, item);
     }
@@ -900,9 +902,19 @@ fn cannot_check(item: &mut Leftover, text: String) {
 
 /// One walk through everything in the item, build output included: a `.git`, or a bare
 /// repository's folder (`HEAD`, `objects/`, `refs/`), below its top is a nested repository; a link
-/// that leads to named data protects the item. A worktree's, clone's or orphan's own top-level
-/// `.git` is its own. Whatever stopped the walk somewhere is a `cannot_check`.
-fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Verdict) {
+/// that leads to named data protects the item. Whatever stopped the walk somewhere is a
+/// `cannot_check`: nothing is left out silently.
+fn search_inside(
+    guard: &ProjectDataGuard,
+    max_entries: usize,
+    item: &mut Leftover,
+    verdict: &mut Verdict,
+) {
+    // A worktree's, clone's or orphan's own top-level `.git` is its own: walked (links in it are
+    // checked) but not a repository inside it. Any other `.git` is reported and not entered: it
+    // is a repository inside the item. Every `HEAD` is reported and walked like any other entry;
+    // only one in a bare repository's folder (`HEAD`, `objects/`, `refs/`) makes that folder a
+    // repository inside the item.
     let own_git = matches!(
         item.kind,
         Kind::Worktree | Kind::TaskClone | Kind::OrphanWorktree
@@ -911,30 +923,29 @@ fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Ve
         let name = name.as_encoded_bytes();
         if name.eq_ignore_ascii_case(b".git") {
             if depth == 1 && own_git {
-                Visit::Skip
+                Visit::Walk
             } else {
                 Visit::Found
             }
         } else if name.eq_ignore_ascii_case(b"HEAD") {
-            Visit::Found
+            Visit::Report
         } else {
             Visit::Walk
         }
     };
-    let search = paths::search_tree(
-        &item.path,
-        NESTED_SEARCH_DEPTH,
-        NESTED_SEARCH_ENTRIES,
-        &visit,
-    );
+    let search = paths::search_tree(&item.path, NESTED_SEARCH_DEPTH, max_entries, &visit);
+    let own = item.path.join(".git");
     let repositories: Vec<&Path> = search
         .found
         .iter()
         .filter_map(|found| {
             let name = found.file_name()?.as_encoded_bytes();
             let holder = found.parent()?;
-            // A `.git`, or a `HEAD` in a bare repository's folder.
-            (name.eq_ignore_ascii_case(b".git") || is_bare_repository(holder)).then_some(holder)
+            if name.eq_ignore_ascii_case(b".git") {
+                Some(holder)
+            } else {
+                (holder != own && is_bare_repository(holder)).then_some(holder)
+            }
         })
         .collect();
     if let Some(first) = repositories.first()
@@ -1007,26 +1018,24 @@ fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Ve
     let mut via: Vec<&PathBuf> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
     for link in &search.links {
-        let target = match paths::resolve(link) {
-            Ok(target) => target,
-            // A link to nothing: where it points may still be named (data not there yet).
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::read_link(link) {
-                Ok(to) => without_dots(&link.parent().unwrap_or(link).join(to)),
-                Err(e) => {
-                    unresolved.push(format!("{} ({e})", paths::display(link)));
-                    continue;
-                }
-            },
-            Err(e) => {
-                unresolved.push(format!("{} ({e})", paths::display(link)));
+        let targets = match link_targets(link) {
+            Ok(targets) => targets,
+            Err(why) => {
+                unresolved.push(format!("{} ({why})", paths::display(link)));
                 continue;
             }
         };
-        let matched = guard.matched(&target, None);
-        verdict.touched.extend(matched.touched);
-        if !matched.named_in.is_empty() {
+        let mut leads_to_data = false;
+        for target in &targets {
+            let matched = guard.matched(target, None);
+            verdict.touched.extend(matched.touched);
+            if !matched.named_in.is_empty() {
+                leads_to_data = true;
+                verdict.named_in.extend(matched.named_in);
+            }
+        }
+        if leads_to_data {
             via.push(link);
-            verdict.named_in.extend(matched.named_in);
         }
     }
     if let Some(first) = via.first() {
@@ -1050,10 +1059,50 @@ fn search_inside(guard: &ProjectDataGuard, item: &mut Leftover, verdict: &mut Ve
     }
 }
 
+/// How many links in a row are followed to where a link to nothing points (as the systems' own
+/// limits, about 40).
+pub const MAX_LINK_HOPS: usize = 40;
+
+/// Where `link` leads: its target with every link resolved, or, for a link to nothing, each place
+/// the chain of links points to in turn (up to [`MAX_LINK_HOPS`]), the last one missing. An error
+/// says why that couldn't be told.
+fn link_targets(link: &Path) -> Result<Vec<PathBuf>, String> {
+    match paths::resolve(link) {
+        Ok(target) => return Ok(vec![target]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    // A link to nothing: where it points may still be named (data not there yet).
+    let mut targets = Vec::new();
+    let mut at = link.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        let to = fs::read_link(&at).map_err(|e| e.to_string())?;
+        let next = without_dots(&at.parent().unwrap_or(&at).join(to));
+        targets.push(next.clone());
+        match paths::resolve(&next) {
+            Ok(real) => {
+                targets.push(real);
+                return Ok(targets);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        match paths::is_link_or_reparse(&next) {
+            Ok(true) => at = next,
+            // Missing (or a folder above it is): the end of the chain.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(targets),
+            Ok(false) => return Ok(targets),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("more than {MAX_LINK_HOPS} links in a row"))
+}
+
 /// git's own test for a repository folder: `HEAD`, `objects/` and `refs/` (not through links).
 fn is_bare_repository(dir: &Path) -> bool {
     let is_dir = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir());
-    fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file())
+    // Old repositories may keep `HEAD` as a link.
+    fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| !m.is_dir())
         && is_dir("objects")
         && is_dir("refs")
 }

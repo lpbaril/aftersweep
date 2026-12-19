@@ -965,3 +965,167 @@ fn named_path_spelled_through_a_link_into_the_candidate_is_held() {
         assert!(!g.is_protected(&fake.home().join("elsewhere")), "{text}");
     }
 }
+
+// MARK: Fix round 2
+
+/// Puts a link to named data (`<under>/rec`), or a repository (`<under>/inner`), in `folder`.
+#[cfg(unix)]
+fn plant(folder: &Path, under: &str, link_to: Option<&Path>) {
+    let holder = dir(&folder.join(under));
+    match link_to {
+        Some(target) => std::os::unix::fs::symlink(target, holder.join("rec")).unwrap(),
+        None => {
+            dir(&holder.join("inner/.git"));
+        }
+    }
+}
+
+/// `HEAD`, `head`… folders hide nothing: a link to named data or a repository below one is found.
+#[cfg(unix)]
+#[test]
+fn folders_named_head_are_searched_in_worktrees() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    write(&repo.join("README.md"), "Recordings: ~/recordings\n");
+    let data = dir(&fake.home().join("recordings"));
+    let cases = [
+        ("a", "out/head", true),
+        ("b", "out/HEAD", true),
+        ("c", "out/head", false),
+        ("d", "out/HEAD", false),
+    ];
+    let mut worktrees = Vec::new();
+    for (name, under, link) in cases {
+        let wt = fake.worktree(
+            &repo,
+            &format!("proj/.worktrees/{name}"),
+            Some(&format!("feature/{name}")),
+        );
+        plant(&wt, under, link.then_some(data.as_path()));
+        worktrees.push((wt, link));
+    }
+    // A `HEAD` file or folder alone is just an entry.
+    let plain = fake.worktree(&repo, "proj/.worktrees/e", Some("feature/e"));
+    write(&plain.join("notes/HEAD"), "ref: refs/heads/main\n");
+    dir(&plain.join("other/HEAD/deeper"));
+
+    let d = detector(&fake, 8);
+    let scan = d.scan();
+    assert_eq!(listed(&scan), vec![real(&plain)], "{scan:#?}");
+    for (wt, link) in &worktrees {
+        let found = entry(&scan, wt).refused.as_ref().unwrap();
+        let code = if *link {
+            codes::PROTECTED_DATA
+        } else {
+            codes::NESTED_REPOSITORY
+        };
+        assert!(found.has_problem(code), "{found:#?}");
+        assert!(d.classify(wt).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn folders_named_head_are_searched_in_build_output() {
+    let fake = FakeHome::new();
+    let data = dir(&fake.home().join("recordings"));
+    let cases = [
+        ("pa", "head", true),
+        ("pb", "HEAD", true),
+        ("pc", "head", false),
+        ("pd", "HEAD", false),
+    ];
+    let mut outputs = Vec::new();
+    for (name, under, link) in cases {
+        let repo = fake.repo(name);
+        fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        write(&repo.join("README.md"), "Recordings: ~/recordings\n");
+        let modules = dir(&repo.join("node_modules"));
+        fs::write(modules.join("index.js"), "x\n").unwrap();
+        plant(&modules, under, link.then_some(data.as_path()));
+        outputs.push((modules, link));
+    }
+    let d = detector(&fake, 31);
+    let scan = d.scan();
+    for (modules, link) in &outputs {
+        assert!(!listed(&scan).contains(&real(modules)), "{scan:#?}");
+        let found = entry(&scan, modules).refused.as_ref().unwrap();
+        let code = if *link {
+            codes::PROTECTED_DATA
+        } else {
+            codes::NESTED_REPOSITORY
+        };
+        assert!(found.has_problem(code), "{found:#?}");
+    }
+}
+
+#[test]
+fn bare_repository_in_a_head_named_folder_is_still_found() {
+    let fake = FakeHome::new();
+    let task = dir(&fake.home().join("tkt155-w20261208-d25"));
+    dir(&task.join("HEAD"));
+    fake.git(
+        &task.join("HEAD"),
+        &["init", "--bare", "--quiet", "store.git"],
+    );
+    let scan = detector(&fake, 8).scan();
+    let found = entry(&scan, &task).refused.as_ref().unwrap();
+    assert!(found.has_problem(codes::NESTED_REPOSITORY), "{found:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn chain_of_links_to_missing_named_data_is_followed() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    write(&repo.join("AGENTS.md"), "Takes go to ~/recordings/takes\n");
+    let h = fake.home();
+    std::os::unix::fs::symlink(h.join("recordings/takes"), h.join("hop2")).unwrap();
+    std::os::unix::fs::symlink(h.join("hop2"), h.join("hop1")).unwrap();
+    let task = dir(&h.join("tkt155-w20261208-d25"));
+    std::os::unix::fs::symlink(h.join("hop1"), task.join("data")).unwrap();
+    // Longer than the bound: can't be told.
+    let long = dir(&h.join("tkt156-w20261208-d25"));
+    fs::write(long.join("notes.txt"), "notes\n").unwrap();
+    let hops = aftersweep_core::protect::MAX_LINK_HOPS + 1;
+    for n in 1..=hops {
+        let to = if n == hops {
+            h.join("nowhere")
+        } else {
+            h.join(format!("l{}", n + 1))
+        };
+        std::os::unix::fs::symlink(to, h.join(format!("l{n}"))).unwrap();
+    }
+    std::os::unix::fs::symlink(h.join("l1"), long.join("x")).unwrap();
+
+    let d = detector(&fake, 8);
+    let scan = d.scan();
+    let found = entry(&scan, &task);
+    assert_eq!(found.named, vec![home(&fake).join("recordings/takes")]);
+    let refused = found.refused.as_ref().unwrap();
+    assert!(refused.has_problem(codes::PROTECTED_DATA), "{refused:#?}");
+    let kept = item(&scan, &long);
+    assert!(kept.has_problem(codes::CANNOT_CHECK), "{kept:#?}");
+}
+
+#[test]
+fn entry_limit_makes_the_item_cannot_check() {
+    let fake = FakeHome::new();
+    let task = dir(&fake.home().join("tkt155-w20261208-d25"));
+    for n in 0..10 {
+        fs::write(task.join(format!("f{n}")), "x\n").unwrap();
+    }
+    let d = detector(&fake, 8).with_search_entries(3);
+    let scan = d.scan();
+    assert!(scan.protected.is_empty(), "{scan:#?}");
+    let found = item(&scan, &task);
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|p| p.code == codes::CANNOT_CHECK && p.text.contains("entries")),
+        "{found:#?}"
+    );
+    let unlimited = detector(&fake, 8).scan();
+    assert!(!item(&unlimited, &task).has_problem(codes::CANNOT_CHECK));
+}

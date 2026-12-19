@@ -305,10 +305,11 @@ pub fn dir_size_and_files(
 /// directly in the folder searched).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visit {
-    /// Report it in [`TreeSearch::found`]; a folder is not entered.
+    /// Report it in [`TreeSearch::found`]; a folder is not entered. The caller answers for what
+    /// is in it.
     Found,
-    /// Neither report nor enter it.
-    Skip,
+    /// Report it in [`TreeSearch::found`] and treat it like any other entry.
+    Report,
     /// Treat it like any other entry: enter it when it is a folder on the same volume.
     Walk,
 }
@@ -334,8 +335,9 @@ pub struct TreeSearch {
 /// and reparse points are never followed (they are listed in `links`), and folders on another
 /// volume are not entered (`other_volumes`). Folders `max_depth` levels down are not entered
 /// either (`too_deep`), and the search stops after `max_entries` entries (`too_many`). `visit`
-/// decides, by name and depth, what is reported and what is not entered. When `path` is not a
-/// folder that can be listed, it is in `unreadable`.
+/// decides, by name and depth, what is reported, and an entry it reports as [`Visit::Found`] is
+/// not entered. Nothing else is left out: every entry not entered is in one of the lists. When
+/// `path` is not a folder that can be listed, it is in `unreadable`.
 pub fn search_tree(
     path: &Path,
     max_depth: usize,
@@ -376,7 +378,7 @@ pub fn search_tree(
                     result.found.push(child);
                     continue;
                 }
-                Visit::Skip => continue,
+                Visit::Report => result.found.push(child.clone()),
                 Visit::Walk => {}
             }
             // Does not follow links: lstat on Unix, the directory listing's own data on Windows.

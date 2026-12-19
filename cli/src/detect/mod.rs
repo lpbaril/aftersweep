@@ -35,6 +35,7 @@ pub struct Detector {
     git: Git,
     clock: Box<dyn Clock>,
     location: LocationEnv,
+    search_entries: usize,
 }
 
 impl Detector {
@@ -53,7 +54,17 @@ impl Detector {
             git,
             clock,
             location,
+            search_entries: protect::NESTED_SEARCH_ENTRIES,
         }
+    }
+
+    /// The same detector, with the search inside each candidate (for repositories and links to
+    /// protected data) stopping after `entries` entries instead of
+    /// [`NESTED_SEARCH_ENTRIES`](protect::NESTED_SEARCH_ENTRIES); an item it stops in gets
+    /// `cannot_check`.
+    pub fn with_search_entries(mut self, entries: usize) -> Detector {
+        self.search_entries = entries;
+        self
     }
 
     /// The home folder, each top-level home folder (not a standard one) that holds a main checkout
@@ -280,7 +291,13 @@ impl Detector {
     /// about it: listed, or refused. Shared by `scan`, `classify` and `is_protected`.
     fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Found> {
         let mut item = self.classify_raw(ctx, path)?;
-        let verdict = protect::check_candidate(&ctx.guard, &self.git, ctx.finder.gate(), &mut item);
+        let verdict = protect::check_candidate(
+            &ctx.guard,
+            self.search_entries,
+            &self.git,
+            ctx.finder.gate(),
+            &mut item,
+        );
         Some(if verdict.refused {
             // Named paths a refused candidate shows are not shown again on their own.
             ctx.touched.borrow_mut().extend(verdict.touched);
