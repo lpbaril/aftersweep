@@ -7,6 +7,12 @@ import AftersweepCore
 enum Entry {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
+        // The helper's usage needs no data: answer it before anything is read or moved, so it is safe to run
+        // anywhere (CI uses it to check that the built app still starts as the helper).
+        if args.first == "--agent-trash", args.dropFirst().contains(where: { $0 == "--help" || $0 == "-h" }) {
+            print(AgentTrashCommand.usage)
+            exit(0)
+        }
         // Before anything reads the history: bring over data and settings from when the app was called MacSweep.
         LegacyData.migrateFolder(Layout.live)
         LegacyData.migrateSettings(keys: ["agentKind"])

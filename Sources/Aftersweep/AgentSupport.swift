@@ -131,6 +131,7 @@ struct AskAgentButton: View {
 
 struct SettingsView: View {
     @Environment(AppState.self) private var state
+    @Environment(UpdaterModel.self) private var updater
 
     var body: some View {
         @Bindable var state = state
@@ -177,6 +178,16 @@ struct SettingsView: View {
                         NSPasteboard.general.setString(state.layout.historyFolder.path, forType: .string)
                     }
                 }
+            }
+            Section("Updates") {
+                @Bindable var updater = updater
+                Toggle("Check for updates automatically", isOn: $updater.automaticallyChecksForUpdates)
+                    .disabled(!updater.isAvailable)
+                Text(updater.isAvailable
+                     ? "When this is on, Aftersweep asks GitHub about once a day whether a new version is out."
+                     : "Only published releases check for updates.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)

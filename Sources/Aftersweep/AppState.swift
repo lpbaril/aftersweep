@@ -49,7 +49,11 @@ final class AppState {
     var hasFullDiskAccess = false
     var trashSize: Int64?
     var outcome: Outcome?
-    var busy = false
+    /// Removing, uninstalling or waiting on the administrator prompt. An update never relaunches the app meanwhile.
+    var busy = false {
+        didSet { updateGate.setBusy(busy) }
+    }
+    @ObservationIgnored let updateGate = UpdateGate()
 
     // Uninstaller
     var apps: [AppInfo] = []

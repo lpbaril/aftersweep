@@ -2,7 +2,15 @@ import AftersweepCore
 import SwiftUI
 
 struct AftersweepApp: App {
-    @State private var state = AppState()
+    @State private var state: AppState
+    @State private var updater: UpdaterModel
+
+    init() {
+        let state = AppState()
+        _state = State(initialValue: state)
+        _updater = State(initialValue: UpdaterModel(
+            configuration: UpdateConfiguration(infoDictionary: Bundle.main.infoDictionary), gate: state.updateGate))
+    }
 
     var body: some Scene {
         Window("Aftersweep", id: "main") {
@@ -16,9 +24,15 @@ struct AftersweepApp: App {
         }
         .defaultSize(width: 1180, height: 760)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(updater.isAvailable && !updater.canCheckForUpdates)
+            }
+        }
 
         Settings {
-            SettingsView().environment(state)
+            SettingsView().environment(state).environment(updater)
         }
     }
 }
