@@ -3,3 +3,4 @@ dist/
 .superpowers/
 .DS_Store
 cli/target/
+publish.env

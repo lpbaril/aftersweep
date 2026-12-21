@@ -69,6 +69,15 @@ jobs:
           refuses "Set both" AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY
           refuses "AFTERSWEEP_SPARKLE_PUBLIC_KEY must" AFTERSWEEP_FEED_URL=https://example.invalid/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=bad
           refuses "AFTERSWEEP_FEED_URL must" AFTERSWEEP_FEED_URL=http://example.com/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY
+          # Publishing needs the maintainer's settings and stops before building without them,
+          # and an ad-hoc app is never publishable.
+          if ./build.sh --publish > publish-refusal.txt 2>&1; then echo "--publish ran without settings"; exit 1; fi
+          grep -q "Can't publish: set AFTERSWEEP_SIGN_IDENTITY" publish-refusal.txt
+          if grep -qE "Compiling|Building|Build complete" publish-refusal.txt; then echo "--publish built before checking"; exit 1; fi
+          if ./build.sh --check-publishable dist/Aftersweep.app > publishable.txt 2>&1; then
+            echo "An ad-hoc app passed --check-publishable"; exit 1
+          fi
+          grep -q "isn't signed with a Developer ID Application certificate" publishable.txt
           # A test build's feed on this Mac gets the local-networking exception; a published one doesn't.
           AFTERSWEEP_FEED_URL=http://127.0.0.1:8123/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY \
             ./build.sh --print-info-plist > loopback.plist
