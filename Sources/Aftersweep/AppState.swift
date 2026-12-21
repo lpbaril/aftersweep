@@ -50,10 +50,19 @@ final class AppState {
     var trashSize: Int64?
     var outcome: Outcome?
     /// Removing, uninstalling or waiting on the administrator prompt. An update never relaunches the app meanwhile.
-    var busy = false {
-        didSet { updateGate.setBusy(busy) }
-    }
+    var busy: Bool { workCount > 0 }
+    private var workCount = 0
     @ObservationIgnored let updateGate = UpdateGate()
+
+    private func beginWork() {
+        workCount += 1
+        updateGate.beginWork()
+    }
+
+    private func endWork() {
+        workCount -= 1
+        updateGate.endWork()
+    }
 
     // Uninstaller
     var apps: [AppInfo] = []
@@ -381,8 +390,8 @@ final class AppState {
     /// Moves items to the Trash and records each one in the cleanup history.
     private func remove(_ items: [FoundItem], owner: (FoundItem) -> String, reason: (FoundItem) -> String,
                         recovery: (FoundItem) -> String) async -> RemovalResult {
-        busy = true
-        defer { busy = false }
+        beginWork()
+        defer { endWork() }
         let remover = self.remover
         let result = await Task.detached { remover.moveToTrash(items) }.value
         let entries = HistoryDescriber.entries(for: result, owner: owner, reason: reason, recovery: recovery,
@@ -409,11 +418,11 @@ final class AppState {
     }
 
     func emptyTrash() async {
-        busy = true
+        beginWork()
         let remover = self.remover
         let history = self.history
         let r = await Task.detached { let r = remover.emptyTrash(); try? history.reconcile(); return r }.value
-        busy = false
+        endWork()
         refreshStatus()
         if r.cancelled {
             outcome = Outcome(message: "Some items in the Trash need your administrator password to delete.", isError: true)

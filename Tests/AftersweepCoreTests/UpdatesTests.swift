@@ -38,33 +38,48 @@ final class UpdatesTests: XCTestCase {
         let gate = UpdateGate()
         var ran = 0
         XCTAssertFalse(gate.shouldPostponeRelaunch { ran += 1 })
-        gate.setBusy(true)
-        gate.setBusy(false)
+        gate.beginWork()
+        gate.endWork()
         XCTAssertEqual(ran, 0)
     }
 
     @MainActor func testGatePostponesWhileBusyAndRunsOnce() {
         let gate = UpdateGate()
         var ran = 0
-        gate.setBusy(true)
+        gate.beginWork()
         XCTAssertTrue(gate.isBusy)
         XCTAssertTrue(gate.shouldPostponeRelaunch { ran += 1 })
-        gate.setBusy(true)
         XCTAssertEqual(ran, 0)
-        gate.setBusy(false)
+        gate.endWork()
         XCTAssertEqual(ran, 1)
-        gate.setBusy(true)
-        gate.setBusy(false)
+        gate.beginWork()
+        gate.endWork()
+        XCTAssertEqual(ran, 1)
+    }
+
+    /// Two jobs overlap (say, Empty Trash started while a removal waits on the administrator prompt): the relaunch
+    /// waits until the last one ends.
+    @MainActor func testGateWaitsForEveryOverlappingJob() {
+        let gate = UpdateGate()
+        var ran = 0
+        gate.beginWork()
+        gate.beginWork()
+        XCTAssertTrue(gate.shouldPostponeRelaunch { ran += 1 })
+        gate.endWork()
+        XCTAssertTrue(gate.isBusy)
+        XCTAssertEqual(ran, 0)
+        gate.endWork()
+        XCTAssertFalse(gate.isBusy)
         XCTAssertEqual(ran, 1)
     }
 
     @MainActor func testGateRunsEveryPendingRelaunchOnce() {
         let gate = UpdateGate()
         var first = 0, second = 0
-        gate.setBusy(true)
+        gate.beginWork()
         XCTAssertTrue(gate.shouldPostponeRelaunch { first += 1 })
         XCTAssertTrue(gate.shouldPostponeRelaunch { second += 1 })
-        gate.setBusy(false)
+        gate.endWork()
         XCTAssertEqual(first, 1)
         XCTAssertEqual(second, 1)
     }

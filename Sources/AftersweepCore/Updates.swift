@@ -27,15 +27,22 @@ public struct UpdateConfiguration: Equatable, Sendable {
 /// Holds back the relaunch that installs an update while Aftersweep is busy (removing, uninstalling, waiting on
 /// the administrator prompt), so an update never interrupts that work.
 @MainActor public final class UpdateGate {
-    public private(set) var isBusy = false
+    /// Jobs can overlap (Empty Trash while a removal waits on the administrator prompt), so they are counted.
+    private var running = 0
     private var pending: [@MainActor () -> Void] = []
 
     public init() {}
 
-    /// When the app stops being busy, every postponed relaunch runs once, in the order they were asked for.
-    public func setBusy(_ busy: Bool) {
-        isBusy = busy
-        guard !busy, !pending.isEmpty else { return }
+    public var isBusy: Bool { running > 0 }
+
+    public func beginWork() {
+        running += 1
+    }
+
+    /// When the last running job ends, every postponed relaunch runs once, in the order they were asked for.
+    public func endWork() {
+        running = max(0, running - 1)
+        guard running == 0, !pending.isEmpty else { return }
         let run = pending
         pending = []
         for proceed in run { proceed() }
