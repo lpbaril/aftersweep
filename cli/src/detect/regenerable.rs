@@ -83,7 +83,7 @@ impl Detector {
         }
         let mut item = blank(path, Kind::Regenerable);
         item.project = Some(repo.to_path_buf());
-        let size = paths::dir_size(path);
+        let size = ctx.finder.walks().size(path, Kind::Regenerable);
         item.modified = size.newest;
         record_size(&mut item, &size);
         item.unpushed = Some(0);

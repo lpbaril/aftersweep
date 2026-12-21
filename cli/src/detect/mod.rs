@@ -4,6 +4,7 @@ pub mod dirty;
 pub mod regenerable;
 pub mod roots;
 pub mod tasks;
+mod walks;
 pub mod worktrees;
 
 use crate::authors::{AuthorFinder, HistorySources};
@@ -371,7 +372,9 @@ impl Detector {
         }
         // One runner for this scan: it reads each checkout's object format once.
         let git = self.git.for_scan();
-        let finder = WorktreeFinder::new(git.clone(), repo_paths);
+        let finder = WorktreeFinder::new(git.clone(), repo_paths).with_walks(
+            walks::CandidateWalks::for_scan(self.limits.entries, self.clock.now()),
+        );
         let histories = self
             .histories
             .clone()
@@ -400,12 +403,19 @@ impl Detector {
     /// A candidate (see [`classify_raw`](Detector::classify_raw)) and what design rule 6 says
     /// about it: listed, or refused. Shared by `scan`, `classify` and `is_protected`.
     fn classify_in(&self, ctx: &Context, path: &Path) -> Option<Found> {
+        // What the walks kept for earlier candidates is no longer needed.
+        ctx.finder.walks().clear();
         let mut item = self.classify_raw(ctx, path)?;
+        let searched = ctx
+            .finder
+            .walks()
+            .take_search(&item.path, item.kind, self.limits.entries);
         let verdict = protect::check_candidate(
             &ctx.guard,
             &self.limits,
             &ctx.git,
             ctx.finder.gate(),
+            searched,
             &mut item,
         );
         Some(if verdict.refused {
@@ -452,11 +462,17 @@ impl Detector {
         });
         let admin = git_admin(item);
         let admin_path = admin.as_ref().ok().and_then(|a| a.as_deref());
-        let walk = inuse::ChangeWalk {
-            max_entries: self.limits.entries,
-            build_output: item.kind == Kind::Regenerable,
-        };
-        let state = inuse::in_use_with(&item.path, dirs, self.clock.as_ref(), admin_path, walk);
+        let walk = walks::change_walk(item.kind, self.limits.entries);
+        // Walked with the candidate's size when it was measured in this scan.
+        let changed = ctx.finder.walks().take_change(&item.path, item.kind, walk);
+        let state = inuse::in_use_given(
+            &item.path,
+            dirs,
+            self.clock.as_ref(),
+            admin_path,
+            walk,
+            changed,
+        );
         item.in_use = match (state, admin) {
             (InUse::No, Err(why)) => InUse::Unknown { why },
             (InUse::Unknown { why }, Err(admin)) => InUse::Unknown {

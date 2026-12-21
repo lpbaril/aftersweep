@@ -316,6 +316,19 @@ pub fn in_use_with(
     git_admin: Option<&Path>,
     walk: ChangeWalk,
 ) -> InUse {
+    in_use_given(path, dirs, clock, git_admin, walk, None)
+}
+
+/// [`in_use_with`], given the change-time walk's outcome when a walk over the item already ran it
+/// ([`ChangeWalker`], with the same `walk`).
+pub(crate) fn in_use_given(
+    path: &Path,
+    dirs: &ProcessDirs,
+    clock: &dyn Clock,
+    git_admin: Option<&Path>,
+    walk: ChangeWalk,
+    changed: Option<Result<Option<String>, String>>,
+) -> InUse {
     let mut unknown: Vec<String> = Vec::new();
     let mut check = |result: Result<Option<String>, String>| -> Option<InUse> {
         match result {
@@ -350,7 +363,8 @@ pub fn in_use_with(
     if let Some(yes) = check(open_files::open_file_under(path)) {
         return yes;
     }
-    if let Some(yes) = check(changed_recently(path, clock.now(), walk)) {
+    let changed = changed.unwrap_or_else(|| changed_recently(path, clock.now(), walk));
+    if let Some(yes) = check(changed) {
         return yes;
     }
     if unknown.is_empty() {
@@ -454,43 +468,60 @@ fn changed_recently(
     now: SystemTime,
     options: ChangeWalk,
 ) -> Result<Option<String>, String> {
-    let mut walk = Walk {
-        limit: now.checked_sub(IN_USE_WINDOW),
-        options,
-        seen: 0,
-        missed: 0,
-        first_missed: None,
-    };
-    if let Some(recent) = walk.find_recent(path) {
-        return Ok(Some(format!(
-            "it changed within the last 24 hours ({})",
-            paths::display(&recent)
-        )));
-    }
-    match walk.first_missed {
-        Some(first) => Err(format!(
-            "its change time could not be read completely ({} parts not walked; first: {first})",
-            walk.missed
-        )),
-        None => Ok(None),
-    }
+    let mut walk = ChangeWalker::new(now, options);
+    paths::walk_together(path, &mut [&mut walk]);
+    walk.outcome()
 }
 
 /// The files of a `.git` folder that change on commit, checkout, staging and fetch (Swift's
 /// `repoIdleSince`); the rest of git's internals don't count.
 const GIT_FILES: [&str; 4] = ["index", "HEAD", "logs/HEAD", "FETCH_HEAD"];
 
-/// One change-time walk: what counts as recent, and what couldn't be walked.
-struct Walk {
+/// One change-time walk ([`changed_recently`]), to run alone or with others
+/// ([`paths::walk_together`]): what counts as recent, and what couldn't be walked.
+pub(crate) struct ChangeWalker {
     /// Changed after this: recent (`None`: everything is).
     limit: Option<SystemTime>,
     options: ChangeWalk,
     seen: usize,
     missed: usize,
     first_missed: Option<String>,
+    found: Option<PathBuf>,
+    volume: u64,
 }
 
-impl Walk {
+impl ChangeWalker {
+    /// A walk for changes within [`IN_USE_WINDOW`] before `now`.
+    pub(crate) fn new(now: SystemTime, options: ChangeWalk) -> ChangeWalker {
+        ChangeWalker {
+            limit: now.checked_sub(IN_USE_WINDOW),
+            options,
+            seen: 0,
+            missed: 0,
+            first_missed: None,
+            found: None,
+            volume: 0,
+        }
+    }
+
+    /// What [`changed_recently`] says: the first recent change, else whether the walk went
+    /// everywhere.
+    pub(crate) fn outcome(self) -> Result<Option<String>, String> {
+        if let Some(recent) = self.found {
+            return Ok(Some(format!(
+                "it changed within the last 24 hours ({})",
+                paths::display(&recent)
+            )));
+        }
+        match self.first_missed {
+            Some(first) => Err(format!(
+                "its change time could not be read completely ({} parts not walked; first: {first})",
+                self.missed
+            )),
+            None => Ok(None),
+        }
+    }
+
     fn miss(&mut self, what: String) {
         self.missed += 1;
         if self.first_missed.is_none() {
@@ -510,8 +541,15 @@ impl Walk {
     }
 
     /// True for a folder that is not a link or reparse point; one that can't be told is missed.
-    fn can_enter(&mut self, dir: &Path) -> bool {
-        match paths::is_link_or_reparse(dir) {
+    /// `meta` is the folder's own `symlink_metadata`, which on Unix already says it; Windows asks
+    /// the folder again, as the walk alone always did.
+    fn can_enter(&mut self, dir: &Path, meta: &fs::Metadata) -> bool {
+        let link = if cfg!(unix) {
+            Ok(paths::link_or_reparse(meta))
+        } else {
+            paths::is_link_or_reparse(dir)
+        };
+        match link {
             Ok(link) => !link,
             Err(e) => {
                 self.miss(format!("{} ({e})", paths::display(dir)));
@@ -519,84 +557,100 @@ impl Walk {
             }
         }
     }
+}
 
-    /// The first recently changed entry found, if any.
-    fn find_recent(&mut self, path: &Path) -> Option<PathBuf> {
-        let root = match fs::symlink_metadata(path) {
+impl paths::Walk for ChangeWalker {
+    fn start(&mut self, root: &paths::Seen) -> Option<paths::DirState> {
+        let path = root.path();
+        let meta = match root.meta() {
             Ok(meta) => meta,
             Err(e) => {
                 self.miss(format!("{} ({e})", paths::display(path)));
                 return None;
             }
         };
-        if self.recent(path, &root) {
-            return Some(path.to_path_buf());
-        }
-        if !root.is_dir() || !self.can_enter(path) {
+        if self.recent(path, meta) {
+            self.found = Some(path.to_path_buf());
             return None;
         }
-        let volume = volume_of(&root);
-        let mut pending = vec![path.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            let top = dir == path;
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) => {
-                    self.miss(format!("{} ({e})", paths::display(&dir)));
-                    continue;
-                }
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        self.miss(format!("{} ({e})", paths::display(&dir)));
-                        break;
+        if !meta.is_dir() || !self.can_enter(path, meta) {
+            return None;
+        }
+        self.volume = volume_of(meta);
+        Some(paths::DirState::top())
+    }
+
+    fn unlistable(&mut self, dir: &Path, _state: &paths::DirState, error: &io::Error) {
+        self.miss(format!("{} ({error})", paths::display(dir)));
+    }
+
+    fn entry(
+        &mut self,
+        dir: &Path,
+        state: &paths::DirState,
+        entry: Result<&paths::Seen, &io::Error>,
+    ) -> paths::Step {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                self.miss(format!("{} ({e})", paths::display(dir)));
+                return paths::Step::Break;
+            }
+        };
+        self.seen += 1;
+        if self.seen > self.options.max_entries {
+            let max = self.options.max_entries;
+            self.miss(format!("the walk stopped after {max} entries"));
+            return paths::Step::Stop;
+        }
+        let top = state.depth == 0;
+        let child = entry.path();
+        let name = entry.name();
+        if top && !self.options.build_output && is_regenerable_name(name) {
+            return paths::Step::Next;
+        }
+        // Its own `symlink_metadata`: on Unix that is the listing's lstat, read once for every
+        // walk; on Windows the listing's record can hold stale times, so the entry is asked.
+        let asked;
+        let meta = if cfg!(unix) {
+            entry.meta()
+        } else {
+            asked = fs::symlink_metadata(child);
+            &asked
+        };
+        let meta = match meta {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.miss(format!("{} ({e})", paths::display(child)));
+                return paths::Step::Next;
+            }
+        };
+        if top && name == ".git" && meta.is_dir() {
+            for file in GIT_FILES {
+                let inner = join_rel(child, file);
+                match fs::symlink_metadata(&inner) {
+                    Ok(meta) if self.recent(&inner, &meta) => {
+                        self.found = Some(inner);
+                        return paths::Step::Stop;
                     }
-                };
-                self.seen += 1;
-                if self.seen > self.options.max_entries {
-                    let max = self.options.max_entries;
-                    self.miss(format!("the walk stopped after {max} entries"));
-                    return None;
-                }
-                let child = entry.path();
-                let name = entry.file_name();
-                if top && !self.options.build_output && is_regenerable_name(&name) {
-                    continue;
-                }
-                let meta = match fs::symlink_metadata(&child) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        self.miss(format!("{} ({e})", paths::display(&child)));
-                        continue;
-                    }
-                };
-                if top && name == ".git" && meta.is_dir() {
-                    for file in GIT_FILES {
-                        let inner = join_rel(&child, file);
-                        match fs::symlink_metadata(&inner) {
-                            Ok(meta) if self.recent(&inner, &meta) => return Some(inner),
-                            Ok(_) => {}
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => self.miss(format!("{} ({e})", paths::display(&inner))),
-                        }
-                    }
-                    continue;
-                }
-                if self.recent(&child, &meta) {
-                    return Some(child);
-                }
-                if meta.is_dir() && self.can_enter(&child) {
-                    if volume_of(&meta) == volume {
-                        pending.push(child);
-                    } else {
-                        self.miss(format!("{} is on another volume", paths::display(&child)));
-                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => self.miss(format!("{} ({e})", paths::display(&inner))),
                 }
             }
+            return paths::Step::Next;
         }
-        None
+        if self.recent(child, meta) {
+            self.found = Some(child.to_path_buf());
+            return paths::Step::Stop;
+        }
+        if meta.is_dir() && self.can_enter(child, meta) {
+            if volume_of(meta) == self.volume {
+                return paths::Step::Enter(state.below());
+            }
+            self.miss(format!("{} is on another volume", paths::display(child)));
+        }
+        paths::Step::Next
     }
 }
 

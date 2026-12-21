@@ -50,13 +50,13 @@ impl Detector {
     /// unknown: it is listed with `modified` `None`, unless what could be read already changed
     /// within the 7 days.
     pub(super) fn task_item(&self, ctx: &Context, path: &Path, kind: Kind) -> Option<Leftover> {
+        let walks = ctx.finder.walks();
         let (size, files) = if kind == Kind::TaskFolder {
-            let (size, files) = paths::dir_size_and_files(path, &|name| {
-                is_rebuildable_name(name.as_encoded_bytes())
-            });
-            (size, Some(files))
+            let skip = |name: &std::ffi::OsStr| is_rebuildable_name(name.as_encoded_bytes());
+            let (size, files) = walks.measure(path, kind, Some(&skip));
+            (size, Some(files.unwrap_or_default()))
         } else {
-            (paths::dir_size(path), None)
+            (walks.size(path, kind), None)
         };
         let complete = size.unreadable.is_empty();
         match size.newest {

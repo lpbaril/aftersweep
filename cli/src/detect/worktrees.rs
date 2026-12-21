@@ -2,6 +2,7 @@
 //! `orphanItem`, `orphanProblem` and their helpers in `AgentLeftovers.swift`).
 
 use super::dirty::{RemoteRefChecks, work_facts_with};
+use super::walks::CandidateWalks;
 use super::{
     WORKTREE_DIRS, git_failed, git_gate, is_rebuildable_name, path_from_git, read_small_file,
     record_size, run,
@@ -101,16 +102,23 @@ fn parse_worktree_list(out: &[u8]) -> Option<Vec<WorktreeEntry>> {
 /// [`WorktreeFinder`], which reads each once.
 pub fn inspect_worktree(git: &Git, path: &Path) -> Leftover {
     let listed = git_gate(git).and_then(|()| list_worktrees(git, path));
-    inspect_listed(git, path, listed, &RemoteRefChecks::default())
+    inspect_listed(
+        git,
+        path,
+        listed,
+        &RemoteRefChecks::default(),
+        &CandidateWalks::default(),
+    )
 }
 
-/// [`inspect_worktree`] with git's list (from inside `path`) already read, and the remote-tracking
-/// ref checks done so far in this scan.
+/// [`inspect_worktree`] with git's list (from inside `path`) already read, the remote-tracking
+/// ref checks done so far in this scan, and the scan's walks over candidates.
 fn inspect_listed(
     git: &Git,
     path: &Path,
     listed: Result<Vec<WorktreeEntry>, Problem>,
     checks: &RemoteRefChecks,
+    walks: &CandidateWalks,
 ) -> Leftover {
     let mut item = blank(path, Kind::Worktree);
     match listed {
@@ -146,7 +154,7 @@ fn inspect_listed(
         }
     }
     item.markers = markers(path, item.branch.as_deref());
-    measure(&mut item);
+    measure(&mut item, walks);
     item
 }
 
@@ -160,6 +168,8 @@ pub struct WorktreeFinder {
     noted: Mutex<Vec<Problem>>,
     /// The remote-tracking ref checks done so far, shared by the worktrees of one repository.
     remote_refs: RemoteRefChecks,
+    /// The walks over candidates (one per candidate in a scan).
+    walks: CandidateWalks,
 }
 
 impl WorktreeFinder {
@@ -172,12 +182,24 @@ impl WorktreeFinder {
             lists: Mutex::new(HashMap::new()),
             noted: Mutex::new(Vec::new()),
             remote_refs: RemoteRefChecks::default(),
+            walks: CandidateWalks::default(),
         }
+    }
+
+    /// With the scan's walks over candidates, which also search them and walk them for changes.
+    pub(crate) fn with_walks(mut self, walks: CandidateWalks) -> WorktreeFinder {
+        self.walks = walks;
+        self
     }
 
     /// The remote-tracking ref checks done so far in this scan.
     pub(crate) fn remote_refs(&self) -> &RemoteRefChecks {
         &self.remote_refs
+    }
+
+    /// The walks over this scan's candidates.
+    pub(crate) fn walks(&self) -> &CandidateWalks {
+        &self.walks
     }
 
     /// Scan-level problems met while classifying: folders git lists as worktrees of a repo but
@@ -232,7 +254,7 @@ impl WorktreeFinder {
                             let mut lists = self.lists.lock().unwrap();
                             lists.entry(repo.clone()).or_insert(Ok(all.clone()));
                         }
-                        inspect_listed(&self.git, path, inside, &self.remote_refs)
+                        inspect_listed(&self.git, path, inside, &self.remote_refs, &self.walks)
                     }
                     _ => match self.orphan_item(path, Some(inside.is_ok())) {
                         Some(item) => item,
@@ -329,14 +351,14 @@ impl WorktreeFinder {
             item.markers = markers(path, None);
             match problem {
                 Some(problem) => {
-                    measure(&mut item);
+                    measure(&mut item, &self.walks);
                     item.problems.push(problem);
                 }
                 None => {
                     // One walk gives both the size and the files.
-                    let (size, files) = paths::dir_size_and_files(path, &|name| {
-                        is_rebuildable_name(name.as_encoded_bytes())
-                    });
+                    let skip = |name: &OsStr| is_rebuildable_name(name.as_encoded_bytes());
+                    let (size, files) = self.walks.measure(path, item.kind, Some(&skip));
+                    let files = files.unwrap_or_default();
                     measured(&mut item, size);
                     record_files_without_repo(&mut item, files, &self.repos);
                 }
@@ -745,8 +767,8 @@ pub(crate) fn blank(path: &Path, kind: Kind) -> Leftover {
 }
 
 /// Size and newest modification time; what couldn't be read is a problem.
-fn measure(item: &mut Leftover) {
-    let size = paths::dir_size(&item.path);
+fn measure(item: &mut Leftover, walks: &CandidateWalks) {
+    let size = walks.size(&item.path, item.kind);
     measured(item, size);
 }
 

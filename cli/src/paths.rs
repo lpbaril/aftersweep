@@ -272,7 +272,9 @@ pub struct SizeResult {
 /// once per name, as in the Mac app. An entry that can't be read goes into `unreadable` and the walk
 /// goes on; a `path` that can't be read is the only entry there, with 0 bytes.
 pub fn dir_size(path: &Path) -> SizeResult {
-    walk(path, None).0
+    let mut size = SizeWalk::new(None);
+    walk_together(path, &mut [&mut size]);
+    size.finish().0
 }
 
 /// What [`dir_size_and_files`] listed, relative to the folder it was given.
@@ -297,7 +299,9 @@ pub fn dir_size_and_files(
     path: &Path,
     skip_folder: &dyn Fn(&std::ffi::OsStr) -> bool,
 ) -> (SizeResult, FileList) {
-    let (size, files) = walk(path, Some(skip_folder));
+    let mut size = SizeWalk::new(Some(skip_folder));
+    walk_together(path, &mut [&mut size]);
+    let (size, files) = size.finish();
     (size, files.unwrap_or_default())
 }
 
@@ -344,66 +348,404 @@ pub fn search_tree(
     max_entries: usize,
     visit: &dyn Fn(&std::ffi::OsStr, usize) -> Visit,
 ) -> TreeSearch {
-    let mut result = TreeSearch::default();
-    let volume = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !link_or_reparse(&meta) => sys::volume(path, &meta),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder")),
-        Err(e) => Err(e),
-    };
-    let Ok(volume) = volume else {
-        result.unreadable.push(path.to_path_buf());
-        return result;
-    };
-    let mut pending = vec![(path.to_path_buf(), 0usize)];
-    let mut seen = 0usize;
-    'search: while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            result.unreadable.push(dir);
+    let mut search = SearchWalk::new(max_depth, max_entries, visit);
+    walk_together(path, &mut [&mut search]);
+    search.finish()
+}
+
+/// One entry met by [`walk_together`] (or the folder it starts at), read at most once for all the
+/// walks that look at it: its name, its own metadata (links not followed) and its volume.
+pub(crate) struct Seen<'a> {
+    path: PathBuf,
+    name: std::ffi::OsString,
+    entry: Option<&'a fs::DirEntry>,
+    meta: std::cell::OnceCell<io::Result<fs::Metadata>>,
+    volume: std::cell::OnceCell<Option<u64>>,
+}
+
+impl<'a> Seen<'a> {
+    fn root(path: &Path) -> Seen<'a> {
+        Seen {
+            path: path.to_path_buf(),
+            name: path.file_name().unwrap_or_default().to_os_string(),
+            entry: None,
+            meta: std::cell::OnceCell::new(),
+            volume: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn entry(entry: &'a fs::DirEntry) -> Seen<'a> {
+        Seen {
+            path: entry.path(),
+            name: entry.file_name(),
+            entry: Some(entry),
+            meta: std::cell::OnceCell::new(),
+            volume: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn name(&self) -> &std::ffi::OsStr {
+        &self.name
+    }
+
+    /// Without following links: the folder's `symlink_metadata` for the start, and for an entry
+    /// its directory listing's own data (lstat on Unix, the listing's record on Windows).
+    pub(crate) fn meta(&self) -> &io::Result<fs::Metadata> {
+        self.meta.get_or_init(|| match self.entry {
+            Some(entry) => entry.metadata(),
+            None => fs::symlink_metadata(&self.path),
+        })
+    }
+
+    /// The volume it is on ([`sys::volume`], from [`meta`](Seen::meta)); `None` when it can't be
+    /// read.
+    fn volume(&self) -> Option<u64> {
+        *self.volume.get_or_init(|| match self.meta() {
+            Ok(meta) => sys::volume(&self.path, meta).ok(),
+            Err(_) => None,
+        })
+    }
+}
+
+/// Where one of the walks of [`walk_together`] is, in a folder it entered.
+#[derive(Debug, Clone)]
+pub(crate) struct DirState {
+    /// 0 for the folder the walk started at.
+    pub(crate) depth: usize,
+    /// The folder's path relative to the start while files are listed in it.
+    rel: Option<PathBuf>,
+}
+
+impl DirState {
+    /// The folder a walk starts at, with no files listed.
+    pub(crate) fn top() -> DirState {
+        DirState {
+            depth: 0,
+            rel: None,
+        }
+    }
+
+    /// A folder inside this one, with no files listed.
+    pub(crate) fn below(&self) -> DirState {
+        DirState {
+            depth: self.depth + 1,
+            rel: None,
+        }
+    }
+}
+
+/// What a walk does after looking at an entry.
+pub(crate) enum Step {
+    /// Go on with the next entry.
+    Next,
+    /// Enter this entry (a folder) and go on.
+    Enter(DirState),
+    /// Look at nothing more in this folder.
+    Break,
+    /// Look at nothing more at all.
+    Stop,
+}
+
+/// One of the walks [`walk_together`] runs over a tree. Each keeps its own counts and records.
+pub(crate) trait Walk {
+    /// Given the folder the walks start at: the state to enter it with, or `None`.
+    fn start(&mut self, root: &Seen) -> Option<DirState>;
+    /// `dir`, which this walk entered, could not be listed.
+    fn unlistable(&mut self, dir: &Path, state: &DirState, error: &io::Error);
+    /// The next entry of `dir`, or the error that broke its listing off.
+    fn entry(&mut self, dir: &Path, state: &DirState, entry: Result<&Seen, &io::Error>) -> Step;
+}
+
+/// Runs several walks over the tree at `path` in one pass: each folder is listed once, and each
+/// entry's metadata and volume read once, for all the walks that entered the folder. A folder is
+/// entered when any walk enters it, and each walk sees exactly the folders and entries it would
+/// see alone, in the same order: every walk goes depth first, from a stack its subfolders are
+/// pushed onto in listing order, and a stack walk of the shared tree restricted to the folders
+/// one walk entered is that walk's own.
+pub(crate) fn walk_together(path: &Path, walks: &mut [&mut dyn Walk]) {
+    const MAX: usize = 3;
+    assert!(
+        walks.len() <= MAX,
+        "walk_together takes at most {MAX} walks"
+    );
+    let root = Seen::root(path);
+    let mut first: [Option<DirState>; MAX] = Default::default();
+    for (state, walk) in first.iter_mut().zip(walks.iter_mut()) {
+        *state = walk.start(&root);
+    }
+    let mut live = [true; MAX];
+    let mut pending = vec![(path.to_path_buf(), first)];
+    while let Some((dir, mut states)) = pending.pop() {
+        for (state, live) in states.iter_mut().zip(live) {
+            if !live {
+                *state = None;
+            }
+        }
+        if states.iter().all(Option::is_none) {
             continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                for (walk, state) in walks.iter_mut().zip(&states) {
+                    if let Some(state) = state {
+                        walk.unlistable(&dir, state, &e);
+                    }
+                }
+                continue;
+            }
         };
         for entry in entries {
-            if seen >= max_entries {
-                result.too_many = true;
-                break 'search;
+            let seen = entry.as_ref().map(Seen::entry);
+            let seen = seen.as_ref().map_err(|e| *e);
+            let mut enter: [Option<DirState>; MAX] = Default::default();
+            for (i, walk) in walks.iter_mut().enumerate() {
+                let Some(state) = &states[i] else { continue };
+                match walk.entry(&dir, state, seen) {
+                    Step::Next => {}
+                    Step::Enter(inner) => enter[i] = Some(inner),
+                    Step::Break => states[i] = None,
+                    Step::Stop => {
+                        states[i] = None;
+                        live[i] = false;
+                    }
+                }
             }
-            seen += 1;
-            let Ok(entry) = entry else {
-                // The listing broke off: what is left of this folder is not known.
-                result.unreadable.push(dir.clone());
+            if let Ok(seen) = seen
+                && enter.iter().any(Option::is_some)
+            {
+                pending.push((seen.path.clone(), enter));
+            }
+            if states.iter().all(Option::is_none) {
                 break;
-            };
-            let child = entry.path();
-            match visit(&entry.file_name(), depth + 1) {
-                Visit::Found => {
-                    result.found.push(child);
-                    continue;
-                }
-                Visit::Report => result.found.push(child.clone()),
-                Visit::Walk => {}
-            }
-            // Does not follow links: lstat on Unix, the directory listing's own data on Windows.
-            let Ok(meta) = entry.metadata() else {
-                result.unreadable.push(child);
-                continue;
-            };
-            if link_or_reparse(&meta) {
-                result.links.push(child);
-            } else if meta.is_dir() {
-                match sys::volume(&child, &meta) {
-                    Ok(v) if v == volume && depth + 1 >= max_depth => result.too_deep.push(child),
-                    Ok(v) if v == volume => pending.push((child, depth + 1)),
-                    Ok(_) => result.other_volumes.push(child),
-                    Err(_) => result.unreadable.push(child),
-                }
             }
         }
     }
-    result.found.sort();
-    result.links.sort();
-    result.too_deep.sort();
-    result.other_volumes.sort();
-    result.unreadable.sort();
-    result
+}
+
+/// The walk behind [`dir_size`] and [`dir_size_and_files`]; files are listed only when `listing`
+/// is given, and only outside the folders it leaves out.
+pub(crate) struct SizeWalk<'a> {
+    listing: Option<&'a dyn Fn(&std::ffi::OsStr) -> bool>,
+    result: SizeResult,
+    list: Option<FileList>,
+    volume: u64,
+}
+
+impl<'a> SizeWalk<'a> {
+    pub(crate) fn new(listing: Option<&'a dyn Fn(&std::ffi::OsStr) -> bool>) -> SizeWalk<'a> {
+        SizeWalk {
+            listing,
+            result: SizeResult::default(),
+            list: listing.map(|_| FileList::default()),
+            volume: 0,
+        }
+    }
+
+    /// The size, and the files when they were listed.
+    pub(crate) fn finish(self) -> (SizeResult, Option<FileList>) {
+        let mut list = self.list;
+        if let Some(list) = list.as_mut() {
+            list.files.sort();
+        }
+        (self.result, list)
+    }
+
+    /// The empty path while files are listed: the start folder's own place in the list.
+    fn here(&self) -> Option<PathBuf> {
+        self.listing.map(|_| PathBuf::new())
+    }
+}
+
+impl Walk for SizeWalk<'_> {
+    fn start(&mut self, root: &Seen) -> Option<DirState> {
+        let path = root.path();
+        let here = self.here();
+        let meta = match root.meta() {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.result.unreadable.push(path.to_path_buf());
+                list_unreadable(&mut self.list, &here);
+                return None;
+            }
+        };
+        note_modified(&mut self.result, meta);
+        if link_or_reparse(meta) {
+            self.result.skipped.push(path.to_path_buf());
+            // Not a folder that can be listed: its files are unknown, never "none".
+            list_unreadable(&mut self.list, &here);
+            return None;
+        }
+        if !meta.is_dir() {
+            self.result.bytes = on_disk(meta);
+            list_unreadable(&mut self.list, &here);
+            return None;
+        }
+        let Some(volume) = root.volume() else {
+            self.result.unreadable.push(path.to_path_buf());
+            list_unreadable(&mut self.list, &here);
+            return None;
+        };
+        self.volume = volume;
+        Some(DirState {
+            depth: 0,
+            rel: here,
+        })
+    }
+
+    fn unlistable(&mut self, dir: &Path, state: &DirState, _error: &io::Error) {
+        list_unreadable(&mut self.list, &state.rel);
+        self.result.unreadable.push(dir.to_path_buf());
+    }
+
+    fn entry(&mut self, dir: &Path, state: &DirState, entry: Result<&Seen, &io::Error>) -> Step {
+        let Ok(entry) = entry else {
+            // The listing broke off: what is left of this folder is not known.
+            list_unreadable(&mut self.list, &state.rel);
+            self.result.unreadable.push(dir.to_path_buf());
+            return Step::Break;
+        };
+        let child = entry.path();
+        let child_rel = state.rel.as_ref().map(|r| r.join(entry.name()));
+        let Ok(meta) = entry.meta() else {
+            list_unreadable(&mut self.list, &child_rel);
+            self.result.unreadable.push(child.to_path_buf());
+            return Step::Next;
+        };
+        note_modified(&mut self.result, meta);
+        if link_or_reparse(meta) {
+            list_file(&mut self.list, &child_rel);
+            self.result.skipped.push(child.to_path_buf());
+        } else if meta.is_dir() {
+            match entry.volume() {
+                Some(v) if v == self.volume => {
+                    let skip = self.listing.is_some_and(|skip| skip(entry.name()));
+                    return Step::Enter(DirState {
+                        depth: state.depth + 1,
+                        rel: child_rel.filter(|_| !skip),
+                    });
+                }
+                Some(_) => {
+                    list_file(&mut self.list, &child_rel);
+                    self.result.skipped.push(child.to_path_buf());
+                }
+                None => {
+                    list_unreadable(&mut self.list, &child_rel);
+                    self.result.unreadable.push(child.to_path_buf());
+                }
+            }
+        } else if sys::file_on_volume(meta, self.volume) {
+            list_file(&mut self.list, &child_rel);
+            self.result.bytes = self.result.bytes.saturating_add(on_disk(meta));
+        } else {
+            list_file(&mut self.list, &child_rel);
+            self.result.skipped.push(child.to_path_buf());
+        }
+        Step::Next
+    }
+}
+
+/// The walk behind [`search_tree`].
+pub(crate) struct SearchWalk<'a> {
+    max_depth: usize,
+    max_entries: usize,
+    visit: &'a dyn Fn(&std::ffi::OsStr, usize) -> Visit,
+    seen: usize,
+    volume: u64,
+    result: TreeSearch,
+}
+
+impl<'a> SearchWalk<'a> {
+    pub(crate) fn new(
+        max_depth: usize,
+        max_entries: usize,
+        visit: &'a dyn Fn(&std::ffi::OsStr, usize) -> Visit,
+    ) -> SearchWalk<'a> {
+        SearchWalk {
+            max_depth,
+            max_entries,
+            visit,
+            seen: 0,
+            volume: 0,
+            result: TreeSearch::default(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> TreeSearch {
+        let mut result = self.result;
+        result.found.sort();
+        result.links.sort();
+        result.too_deep.sort();
+        result.other_volumes.sort();
+        result.unreadable.sort();
+        result
+    }
+}
+
+impl Walk for SearchWalk<'_> {
+    fn start(&mut self, root: &Seen) -> Option<DirState> {
+        let volume = match root.meta() {
+            Ok(meta) if meta.is_dir() && !link_or_reparse(meta) => root.volume(),
+            _ => None,
+        };
+        let Some(volume) = volume else {
+            self.result.unreadable.push(root.path().to_path_buf());
+            return None;
+        };
+        self.volume = volume;
+        Some(DirState {
+            depth: 0,
+            rel: None,
+        })
+    }
+
+    fn unlistable(&mut self, dir: &Path, _state: &DirState, _error: &io::Error) {
+        self.result.unreadable.push(dir.to_path_buf());
+    }
+
+    fn entry(&mut self, dir: &Path, state: &DirState, entry: Result<&Seen, &io::Error>) -> Step {
+        if self.seen >= self.max_entries {
+            self.result.too_many = true;
+            return Step::Stop;
+        }
+        self.seen += 1;
+        let Ok(entry) = entry else {
+            // The listing broke off: what is left of this folder is not known.
+            self.result.unreadable.push(dir.to_path_buf());
+            return Step::Break;
+        };
+        let child = entry.path();
+        let depth = state.depth;
+        match (self.visit)(entry.name(), depth + 1) {
+            Visit::Found => {
+                self.result.found.push(child.to_path_buf());
+                return Step::Next;
+            }
+            Visit::Report => self.result.found.push(child.to_path_buf()),
+            Visit::Walk => {}
+        }
+        let Ok(meta) = entry.meta() else {
+            self.result.unreadable.push(child.to_path_buf());
+            return Step::Next;
+        };
+        if link_or_reparse(meta) {
+            self.result.links.push(child.to_path_buf());
+        } else if meta.is_dir() {
+            match entry.volume() {
+                Some(v) if v == self.volume && depth + 1 >= self.max_depth => {
+                    self.result.too_deep.push(child.to_path_buf())
+                }
+                Some(v) if v == self.volume => return Step::Enter(state.below()),
+                Some(_) => self.result.other_volumes.push(child.to_path_buf()),
+                None => self.result.unreadable.push(child.to_path_buf()),
+            }
+        }
+        Step::Next
+    }
 }
 
 /// Records `rel` (when files are being listed there) as unreadable.
@@ -420,104 +762,13 @@ fn list_file(list: &mut Option<FileList>, rel: &Option<PathBuf>) {
     }
 }
 
-/// The walk behind [`dir_size`] and [`dir_size_and_files`]; files are listed only when `listing`
-/// is given, and only outside the folders it leaves out.
-fn walk(
-    path: &Path,
-    listing: Option<&dyn Fn(&std::ffi::OsStr) -> bool>,
-) -> (SizeResult, Option<FileList>) {
-    let mut result = SizeResult::default();
-    let mut list = listing.map(|_| FileList::default());
-    let here = Some(PathBuf::new());
-    let root = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(_) => {
-            result.unreadable.push(path.to_path_buf());
-            list_unreadable(&mut list, &here);
-            return (result, list);
-        }
-    };
-    note_modified(&mut result, &root);
-    if link_or_reparse(&root) {
-        result.skipped.push(path.to_path_buf());
-        // Not a folder that can be listed: its files are unknown, never "none".
-        list_unreadable(&mut list, &here);
-        return (result, list);
-    }
-    if !root.is_dir() {
-        result.bytes = on_disk(&root);
-        list_unreadable(&mut list, &here);
-        return (result, list);
-    }
-    let Ok(volume) = sys::volume(path, &root) else {
-        result.unreadable.push(path.to_path_buf());
-        list_unreadable(&mut list, &here);
-        return (result, list);
-    };
-    // Each folder, with its path relative to `path` while its files are listed.
-    let mut pending = vec![(path.to_path_buf(), here)];
-    while let Some((dir, rel)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            list_unreadable(&mut list, &rel);
-            result.unreadable.push(dir);
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                // The listing broke off: what is left of this folder is not known.
-                list_unreadable(&mut list, &rel);
-                result.unreadable.push(dir.clone());
-                break;
-            };
-            let child = entry.path();
-            let child_rel = rel.as_ref().map(|r| r.join(entry.file_name()));
-            // Does not follow links: lstat on Unix, the directory listing's own data on Windows.
-            let Ok(meta) = entry.metadata() else {
-                list_unreadable(&mut list, &child_rel);
-                result.unreadable.push(child);
-                continue;
-            };
-            note_modified(&mut result, &meta);
-            if link_or_reparse(&meta) {
-                list_file(&mut list, &child_rel);
-                result.skipped.push(child);
-            } else if meta.is_dir() {
-                match sys::volume(&child, &meta) {
-                    Ok(v) if v == volume => {
-                        let skip = listing.is_some_and(|skip| skip(&entry.file_name()));
-                        pending.push((child, child_rel.filter(|_| !skip)));
-                    }
-                    Ok(_) => {
-                        list_file(&mut list, &child_rel);
-                        result.skipped.push(child);
-                    }
-                    Err(_) => {
-                        list_unreadable(&mut list, &child_rel);
-                        result.unreadable.push(child);
-                    }
-                }
-            } else if sys::file_on_volume(&meta, volume) {
-                list_file(&mut list, &child_rel);
-                result.bytes = result.bytes.saturating_add(on_disk(&meta));
-            } else {
-                list_file(&mut list, &child_rel);
-                result.skipped.push(child);
-            }
-        }
-    }
-    if let Some(list) = list.as_mut() {
-        list.files.sort();
-    }
-    (result, list)
-}
-
 fn note_modified(result: &mut SizeResult, meta: &fs::Metadata) {
     if let Ok(modified) = meta.modified() {
         result.newest = result.newest.max(Some(modified));
     }
 }
 
-fn link_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn link_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

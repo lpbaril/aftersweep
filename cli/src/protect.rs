@@ -848,11 +848,14 @@ pub const REFUSING: [&str; 4] = [
 /// or gitlink in a worktree or clone (`submodule`), a clone whose git folder serves worktrees outside it (`serves_worktrees`). Each
 /// check that can't finish adds `cannot_check`, which doesn't refuse. `gate` says whether git may
 /// be asked; when it may not, the gitlink check is not run and that is a `cannot_check`.
+/// `searched`: the search inside the item, when the walk that measured it already did it (with
+/// [`search_visit`] for its kind, [`NESTED_SEARCH_DEPTH`] and `limits`); else it is walked here.
 pub(crate) fn check_candidate(
     guard: &ProjectDataGuard,
     limits: &SearchLimits,
     git: &Git,
     gate: Result<(), Problem>,
+    searched: Option<paths::TreeSearch>,
     item: &mut Leftover,
 ) -> Verdict {
     let mut verdict = Verdict::default();
@@ -882,7 +885,7 @@ pub(crate) fn check_candidate(
         ));
         verdict.named_in.extend(matched.named_in);
     }
-    search_inside(guard, limits, item, &mut verdict);
+    search_inside(guard, limits, searched, item, &mut verdict);
     if matches!(item.kind, Kind::Worktree | Kind::TaskClone) {
         submodules(git, gate, item);
     }
@@ -920,26 +923,22 @@ fn cannot_check(item: &mut Leftover, text: String) {
     ));
 }
 
-/// One walk through everything in the item, build output included: a `.git`, or a bare
-/// repository's folder (`HEAD`, `objects/`, `refs/`), below its top is a nested repository; a link
-/// that leads to named data protects the item. Whatever stopped the walk somewhere is a
-/// `cannot_check`: nothing is left out silently.
-fn search_inside(
-    guard: &ProjectDataGuard,
-    limits: &SearchLimits,
-    item: &mut Leftover,
-    verdict: &mut Verdict,
-) {
-    // A worktree's, clone's or orphan's own top-level `.git` is its own: walked (links in it are
-    // checked) but not a repository inside it. Any other `.git` is reported and not entered: it
-    // is a repository inside the item. Every `HEAD` is reported and walked like any other entry;
-    // only one in a bare repository's folder (`HEAD`, `objects/`, `refs/`) makes that folder a
-    // repository inside the item.
-    let own_git = matches!(
-        item.kind,
+/// Whether an item of this kind has a top-level `.git` of its own.
+fn has_own_git(kind: Kind) -> bool {
+    matches!(
+        kind,
         Kind::Worktree | Kind::TaskClone | Kind::OrphanWorktree
-    );
-    let visit = |name: &OsStr, depth: usize| {
+    )
+}
+
+/// What the search inside an item of `kind` reports. A worktree's, clone's or orphan's own
+/// top-level `.git` is its own: walked (links in it are checked) but not a repository inside it.
+/// Any other `.git` is reported and not entered: it is a repository inside the item. Every `HEAD`
+/// is reported and walked like any other entry; only one in a bare repository's folder (`HEAD`,
+/// `objects/`, `refs/`) makes that folder a repository inside the item.
+pub(crate) fn search_visit(kind: Kind) -> impl Fn(&OsStr, usize) -> Visit {
+    let own_git = has_own_git(kind);
+    move |name: &OsStr, depth: usize| {
         let name = name.as_encoded_bytes();
         if name.eq_ignore_ascii_case(b".git") {
             if depth == 1 && own_git {
@@ -952,8 +951,29 @@ fn search_inside(
         } else {
             Visit::Walk
         }
-    };
-    let search = paths::search_tree(&item.path, NESTED_SEARCH_DEPTH, limits.entries, &visit);
+    }
+}
+
+/// One walk through everything in the item, build output included: a `.git`, or a bare
+/// repository's folder (`HEAD`, `objects/`, `refs/`), below its top is a nested repository; a link
+/// that leads to named data protects the item. Whatever stopped the walk somewhere is a
+/// `cannot_check`: nothing is left out silently.
+fn search_inside(
+    guard: &ProjectDataGuard,
+    limits: &SearchLimits,
+    searched: Option<paths::TreeSearch>,
+    item: &mut Leftover,
+    verdict: &mut Verdict,
+) {
+    let own_git = has_own_git(item.kind);
+    let search = searched.unwrap_or_else(|| {
+        paths::search_tree(
+            &item.path,
+            NESTED_SEARCH_DEPTH,
+            limits.entries,
+            &search_visit(item.kind),
+        )
+    });
     // The item's own `.git`, in any case, as the walk matched it.
     let is_own_git = |folder: &Path| {
         own_git
