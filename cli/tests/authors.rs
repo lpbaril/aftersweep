@@ -928,17 +928,23 @@ fn many_items_together_respect_the_read_limit() {
 
 /// bb's searches stop once they took the budget in all: the items left get their markers, and a
 /// scan-level problem says bb was not asked about them.
+///
+/// Only the item searches sleep: a sleep can run long on a busy machine (CI's macOS runners) but
+/// never short, so the budget always holds the first item (the review searches before it take
+/// next to nothing) and always runs out after at most `BUDGET / SLEEP` items, however slow.
 #[test]
 fn bb_searches_stop_when_their_time_is_spent() {
+    const SLEEP: Duration = Duration::from_millis(100);
+    const BUDGET: Duration = Duration::from_millis(500);
     let tmp = TempDir::new().unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = calls.clone();
     let search = bb(move |text: &str| {
         counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(40));
         if BRIEF_SIGNATURES.contains(&text) {
             Vec::new()
         } else {
+            std::thread::sleep(SLEEP);
             strings(&["bb-thread"])
         }
     });
@@ -946,17 +952,27 @@ fn bb_searches_stop_when_their_time_is_spent() {
         .map(|n| item(&format!("/u/p/w{n}"), &[AgentTag::Claude], None))
         .collect();
     let refs: Vec<&Leftover> = items.iter().collect();
-    let finder = AuthorFinder::new(sources(vec![], tmp.path().join("none"), search))
-        .with_bb_budget(Duration::from_millis(200));
+    let finder =
+        AuthorFinder::new(sources(vec![], tmp.path().join("none"), search)).with_bb_budget(BUDGET);
     let found = finder.authors(&refs);
     let asked = calls.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(asked < 20, "bb was asked {asked} times");
-    assert_eq!(
-        found[0].as_ref().map(|a| (a.agent, a.matched)),
-        Some((AgentTag::Bb, true))
+    // The review searches, then the items until the budget is spent: at least one, at most
+    // BUDGET / SLEEP (each takes SLEEP or more).
+    let reviews = BRIEF_SIGNATURES.len();
+    let most = (BUDGET.as_millis() / SLEEP.as_millis()) as usize;
+    assert!(
+        asked > reviews && asked <= reviews + most,
+        "bb was asked {asked} times"
     );
-    let last = found[19].as_ref().unwrap();
-    assert_eq!((last.agent, last.matched), (AgentTag::Claude, false));
+    let answered = asked - reviews;
+    for (i, author) in found.iter().enumerate() {
+        let author = author.as_ref().map(|a| (a.agent, a.matched));
+        if i < answered {
+            assert_eq!(author, Some((AgentTag::Bb, true)), "item {i}");
+        } else {
+            assert_eq!(author, Some((AgentTag::Claude, false)), "item {i}");
+        }
+    }
     let problems = finder.problems();
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].code, codes::HISTORY_UNREADABLE);
