@@ -64,6 +64,8 @@ cd aftersweep
 ./build.sh --release  # builds for Apple Silicon and Intel and zips it for a release
 ```
 
+Builds you make yourself don't check for updates; only published releases do.
+
 Run the tests with `swift test`. They work only on temporary folders and a fake Trash, never on your files.
 GitHub runs the same tests and the release build on every push and pull request.
 

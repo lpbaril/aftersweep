@@ -36,6 +36,29 @@ jobs:
           lipo -info dist/Aftersweep.app/Contents/MacOS/Aftersweep | grep -q "x86_64 arm64"
           codesign --verify --deep --strict dist/Aftersweep.app
           plutil -p dist/Aftersweep.app/Contents/Info.plist | grep -E "Version|Identifier"
+          # Sparkle is embedded, without the XPC services (the app isn't sandboxed).
+          SPARKLE=dist/Aftersweep.app/Contents/Frameworks/Sparkle.framework
+          test -d "$SPARKLE"
+          if [ -e "$SPARKLE/Versions/B/XPCServices" ] || [ -L "$SPARKLE/XPCServices" ]; then
+            echo "Sparkle's XPC services should not be in the app"; exit 1
+          fi
+          # Builds made here have no update feed, so they never check for updates.
+          for key in SUFeedURL SUPublicEDKey; do
+            if plutil -extract "$key" raw dist/Aftersweep.app/Contents/Info.plist >/dev/null 2>&1; then
+              echo "This build should not have $key"; exit 1
+            fi
+          done
+          # The app still starts as the agents' helper with Sparkle linked in.
+          dist/Aftersweep.app/Contents/MacOS/Aftersweep --agent-trash --help > helper-usage.txt
+          head -1 helper-usage.txt | grep -q '^aftersweep-trash: move files to the Trash'
+          # With both settings, the build writes the feed and key; with only one, it stops.
+          AFTERSWEEP_FEED_URL=https://example.invalid/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+            ./build.sh --print-info-plist > with-feed.plist
+          test "$(plutil -extract SUFeedURL raw with-feed.plist)" = https://example.invalid/appcast.xml
+          test "$(plutil -extract SUPublicEDKey raw with-feed.plist)" = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          if AFTERSWEEP_FEED_URL=https://example.invalid/appcast.xml ./build.sh --print-info-plist >/dev/null 2>&1; then
+            echo "build.sh should refuse only one of the two update settings"; exit 1
+          fi
 
       - name: Keep the zip for testing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
