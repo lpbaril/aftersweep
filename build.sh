@@ -26,6 +26,28 @@ if [[ -n $FEED_URL && -z $FEED_KEY ]] || [[ -z $FEED_URL && -n $FEED_KEY ]]; the
   exit 1
 fi
 
+# The same rules as the app's UpdateConfiguration: an https feed with a host, or (test builds only) an http feed
+# on this Mac; a key that is base64 for 32 bytes. Prints https or loopback, or nothing for any other URL.
+feed_kind() {
+  local url
+  url=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  if [[ $url =~ ^https://[^/?#@:]+(:[0-9]+)?([/?#].*)?$ ]]; then echo https
+  elif [[ $url =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?([/?#].*)?$ ]]; then echo loopback
+  fi
+}
+FEED_KIND=
+if [[ -n $FEED_URL ]]; then
+  FEED_KIND=$(feed_kind "$FEED_URL")
+  if [[ -z $FEED_KIND ]]; then
+    echo "AFTERSWEEP_FEED_URL must be an https URL (or, for a test build, http://127.0.0.1 or http://localhost)." >&2
+    exit 1
+  fi
+  if ! [[ $FEED_KEY =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    echo "AFTERSWEEP_SPARKLE_PUBLIC_KEY must be the public key generate_keys prints (base64 of 32 bytes)." >&2
+    exit 1
+  fi
+fi
+
 xml_escape() { local v=${1//&/&amp;}; v=${v//</&lt;}; printf '%s' "${v//>/&gt;}"; }
 
 info_plist() {
@@ -49,6 +71,10 @@ PLIST
   if [[ -n $FEED_URL ]]; then
     printf '  <key>SUFeedURL</key><string>%s</string>\n' "$(xml_escape "$FEED_URL")"
     printf '  <key>SUPublicEDKey</key><string>%s</string>\n' "$(xml_escape "$FEED_KEY")"
+  fi
+  if [[ $FEED_KIND == loopback ]]; then
+    # Test builds only: lets Sparkle read a feed served on this Mac over http.
+    echo '  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>'
   fi
   echo '</dict></plist>'
 }

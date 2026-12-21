@@ -34,6 +34,21 @@ final class UpdatesTests: XCTestCase {
         XCTAssertEqual(padded?.publicEDKey, key)
     }
 
+    /// Test builds use a feed served on this Mac.
+    func testConfigurationAcceptsLoopbackHTTPForTests() {
+        for value in ["http://127.0.0.1:8123/appcast.xml", "http://localhost:8123/appcast.xml"] {
+            XCTAssertEqual(UpdateConfiguration(infoDictionary: ["SUFeedURL": value, "SUPublicEDKey": key])?
+                .feedURL.absoluteString, value)
+        }
+    }
+
+    func testConfigurationRejectsOtherHTTP() {
+        for value in ["http://192.168.1.2/appcast.xml", "http://example.com/appcast.xml",
+                      "http://127.0.0.1.example.com/appcast.xml"] {
+            XCTAssertNil(UpdateConfiguration(infoDictionary: ["SUFeedURL": value, "SUPublicEDKey": key]), value)
+        }
+    }
+
     @MainActor func testGateRelaunchesNowWhenIdle() {
         let gate = UpdateGate()
         var ran = 0

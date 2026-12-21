@@ -56,8 +56,25 @@ jobs:
             ./build.sh --print-info-plist > with-feed.plist
           test "$(plutil -extract SUFeedURL raw with-feed.plist)" = https://example.invalid/appcast.xml
           test "$(plutil -extract SUPublicEDKey raw with-feed.plist)" = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-          if AFTERSWEEP_FEED_URL=https://example.invalid/appcast.xml ./build.sh --print-info-plist >/dev/null 2>&1; then
-            echo "build.sh should refuse only one of the two update settings"; exit 1
+          KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          # refuses <stderr text> <env assignments...>: build.sh must stop and say why.
+          refuses() {
+            local want=$1; shift
+            if env "$@" ./build.sh --print-info-plist >/dev/null 2>refusal.txt; then
+              echo "build.sh accepted $*"; exit 1
+            fi
+            grep -q "$want" refusal.txt || { echo "build.sh refused $* without saying '$want'"; cat refusal.txt; exit 1; }
+          }
+          refuses "Set both" AFTERSWEEP_FEED_URL=https://example.invalid/appcast.xml
+          refuses "Set both" AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY
+          refuses "AFTERSWEEP_SPARKLE_PUBLIC_KEY must" AFTERSWEEP_FEED_URL=https://example.invalid/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=bad
+          refuses "AFTERSWEEP_FEED_URL must" AFTERSWEEP_FEED_URL=http://example.com/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY
+          # A test build's feed on this Mac gets the local-networking exception; a published one doesn't.
+          AFTERSWEEP_FEED_URL=http://127.0.0.1:8123/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY \
+            ./build.sh --print-info-plist > loopback.plist
+          test "$(plutil -extract NSAppTransportSecurity.NSAllowsLocalNetworking raw loopback.plist)" = true
+          if plutil -extract NSAppTransportSecurity raw with-feed.plist >/dev/null 2>&1; then
+            echo "An https feed should not get the local-networking exception"; exit 1
           fi
 
       - name: Keep the zip for testing

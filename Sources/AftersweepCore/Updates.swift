@@ -8,13 +8,14 @@ public struct UpdateConfiguration: Equatable, Sendable {
     /// As written in Info.plist, whitespace trimmed: base64 of a 32-byte ed25519 public key.
     public let publicEDKey: String
 
-    /// nil unless both keys are present and valid: an `https` feed URL with a host, and a key that is base64
-    /// for exactly 32 bytes.
+    /// nil unless both keys are present and valid: an `https` feed URL with a host (or, for test builds only, an
+    /// `http` feed on this Mac: host `127.0.0.1` or `localhost`), and a key that is base64 for exactly 32 bytes.
     public init?(infoDictionary: [String: Any]?) {
         guard let feed = infoDictionary?["SUFeedURL"] as? String,
               let url = URL(string: feed),
-              url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || (scheme == "http" && ["127.0.0.1", "localhost"].contains(host.lowercased())),
               let rawKey = infoDictionary?["SUPublicEDKey"] as? String
         else { return nil }
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
