@@ -44,13 +44,27 @@ Aftersweep needs macOS 14 Sonoma or later, on an Apple Silicon or Intel Mac.
 
 1. Download `Aftersweep-<version>.zip` from the [latest release](https://github.com/lpbaril/aftersweep/releases/latest).
 2. Open the zip and drag **Aftersweep** into your **Applications** folder.
-3. Open Aftersweep. macOS says it can't check the app for malicious software: click **Done**.
-4. Open **System Settings → Privacy & Security**, scroll down to **Security**, click **Open Anyway** next to
-   the message about Aftersweep, then confirm with your password.
+3. Open Aftersweep.
 
-Aftersweep is free and isn't signed with a paid Apple Developer ID, which is why macOS asks this. You do it
-once for each new version. On macOS 14 you can instead Control-click the app and choose **Open**. If you'd
-rather not, build it yourself from the source below.
+Aftersweep is signed with a Developer ID and notarized by Apple, so it opens like any other app you download.
+
+**Coming from 1.1.3 or older?** Those versions can't update themselves. Download the latest release once,
+replace the old app in **Applications**, open it, and turn on [Full Disk Access](#full-disk-access) again.
+From then on, updates install from inside the app.
+
+## Updates
+
+- The second time you open Aftersweep, it asks whether to check for updates automatically. You can change
+  this any time in **Aftersweep → Settings → Updates**.
+- **Aftersweep → Check for Updates…** checks right away.
+- When a new version is out, one click downloads it, checks that it's signed by the same developer and with
+  the project's update key, replaces the app and opens it again. If Aftersweep is in the middle of removing
+  something, it waits until that's done.
+
+Checking for updates is the only thing Aftersweep does online, and only if you agree. About once a day it
+downloads a small feed file from this project's GitHub releases to see whether a new version is out. It sends
+nothing else: no usage data and no system profile. GitHub sees what any download shows, such as your IP
+address and the app's version.
 
 ## Build from source
 
@@ -61,10 +75,12 @@ git clone https://github.com/lpbaril/aftersweep.git
 cd aftersweep
 ./build.sh            # builds dist/Aftersweep.app
 ./build.sh --install  # also copies it to /Applications
-./build.sh --release  # builds for Apple Silicon and Intel and zips it for a release
+./build.sh --release  # builds for Apple Silicon and Intel and zips it (ad hoc signed, for testing)
 ```
 
-Builds you make yourself don't check for updates; only published releases do.
+Builds you make yourself don't check for updates; only published releases do. The maintainer publishes with
+`./build.sh --publish`, which signs with a Developer ID, has Apple notarize the app and writes the update
+feed; see `publish.env.example` for its settings.
 
 Run the tests with `swift test`. They work only on temporary folders and a fake Trash, never on your files.
 GitHub runs the same tests and the release build on every push and pull request.
@@ -73,7 +89,7 @@ GitHub runs the same tests and the release build on every push and pull request.
 
 To find everything, Aftersweep needs Full Disk Access: open **System Settings → Privacy & Security → Full
 Disk Access** and turn it on for Aftersweep. Without it, Aftersweep still cleans what it can see but misses
-some leftovers. After installing a new version you may need to turn it on again.
+some leftovers. Full Disk Access stays on when Aftersweep updates itself.
 
 ## Command-line tool
 
