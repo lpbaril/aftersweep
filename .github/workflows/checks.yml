@@ -74,6 +74,22 @@ jobs:
           if ./build.sh --publish > publish-refusal.txt 2>&1; then echo "--publish ran without settings"; exit 1; fi
           grep -q "Can't publish: set AFTERSWEEP_SIGN_IDENTITY" publish-refusal.txt
           if grep -qE "Compiling|Building|Build complete" publish-refusal.txt; then echo "--publish built before checking"; exit 1; fi
+          # A test publish needs a test version and a test feed; a real one has neither.
+          refuses_publish() {
+            local want=$1; shift
+            if env "$@" ./build.sh --publish > publish-refusal.txt 2>&1; then echo "--publish ran with $*"; exit 1; fi
+            grep -q "$want" publish-refusal.txt || { echo "--publish refused $* without '$want'"; cat publish-refusal.txt; exit 1; }
+          }
+          refuses_publish "needs a test version" AFTERSWEEP_FEED_URL=http://127.0.0.1:8123/appcast.xml
+          refuses_publish "is a test version" AFTERSWEEP_VERSION=1.2.0-test.1
+          # publish.env is read before the version, so a test version there counts too.
+          printf 'AFTERSWEEP_VERSION=1.2.0-test.1\n' > publish.env
+          refuses_publish "is a test version"
+          rm publish.env
+          # Old feed output never survives into another build.
+          mkdir -p dist/feed && touch dist/appcast.xml dist/feed/old.zip
+          refuses_publish "Can't publish"
+          if [ -e dist/appcast.xml ] || [ -e dist/feed ]; then echo "An old feed survived a new build"; exit 1; fi
           if ./build.sh --check-publishable dist/Aftersweep.app > publishable.txt 2>&1; then
             echo "An ad-hoc app passed --check-publishable"; exit 1
           fi

@@ -14,8 +14,6 @@
 # (only published releases do). With neither, the app never checks for updates.
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=${AFTERSWEEP_VERSION:-1.1.3}
-BUILD_NUMBER=${AFTERSWEEP_BUILD_NUMBER:-5}
 INSTALL=0; RELEASE=0; PRINT_PLIST=0; PUBLISH=0; CHECK_APP=
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,6 +28,10 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+# The maintainer's settings. Read only when publishing, so other builds never pick up a feed or a version.
+if [[ $PUBLISH == 1 && -f publish.env ]]; then set -a; . ./publish.env; set +a; fi
+VERSION=${AFTERSWEEP_VERSION:-1.1.3}
+BUILD_NUMBER=${AFTERSWEEP_BUILD_NUMBER:-5}
 if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ && $BUILD_NUMBER =~ ^[0-9]+$ ]]; then
   echo "Version $VERSION ($BUILD_NUMBER) isn't a version like 1.2.0 with a whole build number." >&2
   exit 1
@@ -56,11 +58,29 @@ if [[ -n $CHECK_APP ]]; then
   exit 0
 fi
 
+# A feed from an earlier run must never sit next to this run's zip.
+[[ $PRINT_PLIST == 1 ]] || rm -rf dist/appcast.xml dist/feed
+
 PUBLISHED_FEED=https://github.com/lpbaril/aftersweep/releases/latest/download/appcast.xml
 SPARKLE_BIN=.build/artifacts/sparkle/Sparkle/bin
 if [[ $PUBLISH == 1 ]]; then
-  # The maintainer's settings. Read only when publishing, so other builds never pick up a feed.
-  if [[ -f publish.env ]]; then set -a; . ./publish.env; set +a; fi
+  # A published build reads the real feed. Only a test run, with a test version like 1.2.0-test.1, may point at a
+  # feed on this Mac, so a test build can't be mistaken for a release.
+  if [[ -n ${AFTERSWEEP_FEED_URL:-} ]]; then
+    [[ $(printf '%s' "$AFTERSWEEP_FEED_URL" | tr '[:upper:]' '[:lower:]') == http://127.0.0.1* \
+       || $(printf '%s' "$AFTERSWEEP_FEED_URL" | tr '[:upper:]' '[:lower:]') == http://localhost* ]] \
+      || { echo "Can't publish: AFTERSWEEP_FEED_URL is only for test runs with a feed on this Mac." >&2; exit 1; }
+    [[ $VERSION == *-* ]] \
+      || { echo "Can't publish: a test feed needs a test version like 1.2.0-test.1 (AFTERSWEEP_VERSION)." >&2; exit 1; }
+    DOWNLOAD_PREFIX=${AFTERSWEEP_DOWNLOAD_URL_PREFIX:-${AFTERSWEEP_FEED_URL%/*}/}
+  else
+    [[ $VERSION != *-* ]] \
+      || { echo "Can't publish: $VERSION is a test version; it needs a test feed (AFTERSWEEP_FEED_URL)." >&2; exit 1; }
+    AFTERSWEEP_FEED_URL=$PUBLISHED_FEED
+    [[ -z ${AFTERSWEEP_DOWNLOAD_URL_PREFIX:-} ]] \
+      || { echo "Can't publish: AFTERSWEEP_DOWNLOAD_URL_PREFIX is only for test runs." >&2; exit 1; }
+    DOWNLOAD_PREFIX=https://github.com/lpbaril/aftersweep/releases/download/v$VERSION/
+  fi
   missing=()
   [[ -n ${AFTERSWEEP_SIGN_IDENTITY:-} ]] || missing+=(AFTERSWEEP_SIGN_IDENTITY)
   [[ -n ${AFTERSWEEP_NOTARY_PROFILE:-} ]] || missing+=(AFTERSWEEP_NOTARY_PROFILE)
@@ -82,18 +102,6 @@ if [[ $PUBLISH == 1 ]]; then
   AFTERSWEEP_SPARKLE_PUBLIC_KEY=$("$SPARKLE_BIN/generate_keys" --account "$SPARKLE_ACCOUNT" -p 2>/dev/null || true)
   [[ -n $AFTERSWEEP_SPARKLE_PUBLIC_KEY ]] \
     || { echo "Can't publish: no Sparkle key for account $SPARKLE_ACCOUNT in the keychain (see generate_keys)." >&2; exit 1; }
-  # A published build reads the real feed. Only a test run may point at a feed on this Mac.
-  if [[ -n ${AFTERSWEEP_FEED_URL:-} ]]; then
-    [[ $(printf '%s' "$AFTERSWEEP_FEED_URL" | tr '[:upper:]' '[:lower:]') == http://127.0.0.1* \
-       || $(printf '%s' "$AFTERSWEEP_FEED_URL" | tr '[:upper:]' '[:lower:]') == http://localhost* ]] \
-      || { echo "Can't publish: AFTERSWEEP_FEED_URL is only for test runs with a feed on this Mac." >&2; exit 1; }
-    DOWNLOAD_PREFIX=${AFTERSWEEP_DOWNLOAD_URL_PREFIX:-${AFTERSWEEP_FEED_URL%/*}/}
-  else
-    AFTERSWEEP_FEED_URL=$PUBLISHED_FEED
-    [[ -z ${AFTERSWEEP_DOWNLOAD_URL_PREFIX:-} ]] \
-      || { echo "Can't publish: AFTERSWEEP_DOWNLOAD_URL_PREFIX is only for test runs." >&2; exit 1; }
-    DOWNLOAD_PREFIX=https://github.com/lpbaril/aftersweep/releases/download/v$VERSION/
-  fi
 fi
 FEED_URL=${AFTERSWEEP_FEED_URL:-}
 FEED_KEY=${AFTERSWEEP_SPARKLE_PUBLIC_KEY:-}
@@ -220,6 +228,7 @@ if [[ $PUBLISH == 0 ]]; then
     echo "This zip is ad-hoc signed and not for publishing; use --publish."
   fi
 else
+  rm -f "$ZIP"
   drop_build_machine_rpaths "$APP/Contents/MacOS/Aftersweep"
   sign_app "$AFTERSWEEP_SIGN_IDENTITY"
   codesign --verify --deep --strict "$APP"
@@ -252,17 +261,18 @@ else
   echo "Zipped $ZIP (Developer ID signed, notarized and stapled)"
 
   # The feed lists only this version: Sparkle needs only the newest one for full-zip updates.
-  rm -rf dist/feed dist/appcast.xml
   mkdir -p dist/feed
   cp "$ZIP" dist/feed/
   cp "$AFTERSWEEP_RELEASE_NOTES" "dist/feed/Aftersweep-$VERSION.md"
   "$SPARKLE_BIN/generate_appcast" --account "$SPARKLE_ACCOUNT" --download-url-prefix "$DOWNLOAD_PREFIX" \
-    --embed-release-notes --maximum-versions 1 -o dist/appcast.xml dist/feed
-  grep -q "<sparkle:version>$BUILD_NUMBER</sparkle:version>" dist/appcast.xml \
-    && grep -q "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" dist/appcast.xml \
-    && grep -q "url=\"${DOWNLOAD_PREFIX}Aftersweep-$VERSION.zip\"" dist/appcast.xml \
-    && grep -q 'sparkle:edSignature="' dist/appcast.xml \
-    || { echo "dist/appcast.xml doesn't describe $VERSION ($BUILD_NUMBER) as expected." >&2; exit 1; }
+    --embed-release-notes --maximum-versions 1 -o dist/feed/appcast.xml dist/feed
+  # generate_appcast only warns when it can't sign (no key, or a key that isn't the app's), so check.
+  grep -q "<sparkle:version>$BUILD_NUMBER</sparkle:version>" dist/feed/appcast.xml \
+    && grep -q "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" dist/feed/appcast.xml \
+    && grep -q "url=\"${DOWNLOAD_PREFIX}Aftersweep-$VERSION.zip\"" dist/feed/appcast.xml \
+    && grep -q 'sparkle:edSignature="' dist/feed/appcast.xml \
+    || { echo "The feed doesn't describe a signed $VERSION ($BUILD_NUMBER); see dist/feed/appcast.xml." >&2; exit 1; }
+  mv dist/feed/appcast.xml dist/appcast.xml
   echo "Wrote dist/appcast.xml for $VERSION ($BUILD_NUMBER), feed $FEED_URL"
 fi
 if [[ $INSTALL == 1 ]]; then

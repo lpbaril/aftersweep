@@ -57,8 +57,9 @@ From then on, updates install from inside the app.
 - The second time you open Aftersweep, it asks whether to check for updates automatically. You can change
   this any time in **Aftersweep → Settings → Updates**.
 - **Aftersweep → Check for Updates…** checks right away.
-- When a new version is out, one click downloads it, checks that it's signed by the same developer and with
-  the project's update key, replaces the app and opens it again. If Aftersweep is in the middle of removing
+- When a new version is out, one click downloads it, checks that it really comes from this project (signed
+  with the project's update key, or by the same Apple developer if that key ever has to be replaced),
+  replaces the app and opens it again. If Aftersweep is in the middle of removing
   something, it waits until that's done.
 
 Checking for updates is the only thing Aftersweep does online, and only if you agree. About once a day it
