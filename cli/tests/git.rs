@@ -753,3 +753,85 @@ fn nul_fields_splits_porcelain_output() {
     assert_eq!(nul_fields(b"a\0b c\0"), vec![&b"a"[..], &b"b c"[..]]);
     assert_eq!(nul_fields(b"a\0\0b"), vec![&b"a"[..], &b""[..], &b"b"[..]]);
 }
+
+/// A git that writes a line to `log` for each object-format question, then runs the real git.
+#[cfg(unix)]
+fn format_counting_git(fake: &FakeHome, log: &Path) -> Git {
+    let real = sh_path(git().executable());
+    let counting = script(
+        &fake.root().join("counting-git"),
+        &format!(
+            "for a in \"$@\"; do [ \"$a\" = --show-object-format ] && echo asked >> '{}'; done\n\
+             exec '{real}' \"$@\"",
+            sh_path(log)
+        ),
+    );
+    Git::at(&counting, Duration::from_secs(20))
+        .unwrap()
+        .with_caps(MODERN)
+}
+
+#[cfg(unix)]
+fn times_asked(log: &Path) -> usize {
+    fs::read_to_string(log).map_or(0, |t| t.lines().count())
+}
+
+/// A scan's runner reads each checkout's object format once (per folder and options); the plain
+/// runner still asks before every command.
+#[cfg(unix)]
+#[test]
+fn scan_runner_reads_each_object_format_once() {
+    let fake = FakeHome::new();
+    let repo = fake.repo("proj");
+    let other = fake.worktree(&repo, "other", Some("other"));
+    let log = fake.root().join("asked");
+    let plain = format_counting_git(&fake, &log);
+    for _ in 0..3 {
+        assert!(run(&plain, &repo, &["status", "--porcelain"]).ok());
+    }
+    assert_eq!(times_asked(&log), 3, "the plain runner asks every time");
+
+    fs::remove_file(&log).unwrap();
+    let scan = plain.for_scan();
+    for _ in 0..3 {
+        assert!(run(&scan, &repo, &["status", "--porcelain"]).ok());
+        assert!(run(&scan.clone(), &other, &["status", "--porcelain"]).ok());
+    }
+    assert_eq!(times_asked(&log), 2, "once for each folder");
+    // Other options that choose the repository are another question.
+    let git_dir = repo.join(".git");
+    let args = ["--git-dir", git_dir.to_str().unwrap(), "rev-parse", "HEAD"];
+    assert!(run(&scan, &other, &args).ok());
+    assert_eq!(times_asked(&log), 3);
+    // A new runner for the next scan asks again.
+    assert!(run(&plain.for_scan(), &repo, &["status", "--porcelain"]).ok());
+    assert_eq!(times_asked(&log), 4);
+}
+
+/// An answer that refused the run is never kept: the next run asks again, and a folder made
+/// again under the same name is another folder.
+#[cfg(unix)]
+#[test]
+fn scan_runner_keeps_no_refusal_and_no_answer_for_a_folder_made_again() {
+    let fake = FakeHome::new();
+    let log = fake.root().join("asked");
+    let scan = format_counting_git(&fake, &log).for_scan();
+    let plain_folder = fake.home().join("not-a-repo");
+    fs::create_dir_all(&plain_folder).unwrap();
+    for _ in 0..2 {
+        let out = run(&scan, &plain_folder, &["status"]);
+        assert!(!out.ok());
+        assert!(out.err.contains("object format"), "{}", out.err);
+    }
+    assert_eq!(times_asked(&log), 2, "a refusal is asked again");
+
+    fs::remove_file(&log).unwrap();
+    let repo = fake.repo("proj");
+    assert!(run(&scan, &repo, &["status", "--porcelain"]).ok());
+    // Moved away (kept, so its identity can't be reused) and made again as SHA-256.
+    fs::rename(&repo, fake.home().join("proj-old")).unwrap();
+    let again = repo_of_format(&fake, "proj", "sha256");
+    let out = run(&scan, &again, &["status", "--porcelain"]);
+    assert!(out.ok(), "{}", out.err);
+    assert_eq!(times_asked(&log), 2, "the new folder is asked about");
+}

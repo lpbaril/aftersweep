@@ -10,14 +10,16 @@
 use crate::git::run_bounded;
 use crate::model::{AgentTag, Author, Leftover, Problem, codes};
 use crate::paths;
-use std::cell::{OnceCell, RefCell};
-use std::collections::HashSet;
+use aho_corasick::{AhoCorasick, MatchKind};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The first line of every brief Aftersweep writes (Swift's `AgentBrief.signature`). Plain ASCII
 /// with no quote, slash or backslash, so JSON and SQLite histories store it byte for byte.
@@ -40,6 +42,10 @@ const ID_WINDOW: u64 = 4096;
 const SIGNATURE_WINDOW: u64 = 64 << 10;
 /// How long `bb thread search` may take.
 const BB_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long bb's searches may take in all in one scan (or classification): items left when it is
+/// spent are not looked up in bb (a `history_unreadable` problem says so), since a bb that is slow
+/// to answer would otherwise add up to [`BB_TIMEOUT`] for each item.
+pub const BB_BUDGET: Duration = Duration::from_secs(15);
 
 /// Returns the ids of bb threads whose conversation mentions the text, best match first; empty
 /// when bb isn't running or finds nothing.
@@ -150,13 +156,17 @@ pub fn is_valid_conversation_id(agent: AgentTag, id: &str) -> bool {
 }
 
 /// Finds who made items, from one set of histories. Problems reading them are collected (see
-/// [`problems`](AuthorFinder::problems)); a file is reported each time it fails.
+/// [`problems`](AuthorFinder::problems)), each once.
 pub struct AuthorFinder {
     sources: HistorySources,
     max_bytes_per_file: u64,
     chunk_size: usize,
-    /// bb threads that hold a brief signature, asked once.
-    reviews: OnceCell<HashSet<String>>,
+    /// bb threads that hold a brief signature, asked once; `None` when the time bb may take ran
+    /// out before they were all asked (then bb is not used: a review could pass for an author).
+    reviews: OnceCell<Option<HashSet<String>>>,
+    /// How long bb's searches may take in all, and how long they took so far.
+    bb_budget: Duration,
+    bb_spent: Cell<Duration>,
     problems: RefCell<Vec<Problem>>,
 }
 
@@ -168,6 +178,8 @@ impl AuthorFinder {
             max_bytes_per_file: MAX_BYTES_PER_FILE,
             chunk_size: CHUNK_SIZE,
             reviews: OnceCell::new(),
+            bb_budget: BB_BUDGET,
+            bb_spent: Cell::new(Duration::ZERO),
             problems,
         }
     }
@@ -181,6 +193,14 @@ impl AuthorFinder {
         self
     }
 
+    /// Tests only: the same finder letting bb's searches take `budget` in all instead of
+    /// [`BB_BUDGET`].
+    #[doc(hidden)]
+    pub fn with_bb_budget(mut self, budget: Duration) -> AuthorFinder {
+        self.bb_budget = budget;
+        self
+    }
+
     /// Problems met so far (`history_unreadable`), each once.
     pub fn problems(&self) -> Vec<Problem> {
         self.problems.borrow().clone()
@@ -190,39 +210,68 @@ impl AuthorFinder {
     /// Claude Code session that mentions it, else bb's search; reviews and invalid ids skipped.
     /// Without a conversation, its markers give the author in the same order (`matched: false`).
     pub fn author(&self, item: &Leftover) -> Option<Author> {
-        let needles = spellings(item.path.as_os_str().as_encoded_bytes());
-        if needles.is_empty() {
-            return None;
-        }
+        self.authors(&[item]).pop().flatten()
+    }
+
+    /// [`author`](AuthorFinder::author) of each item, in order: the same answers, with each
+    /// history file read once for all the items that still need it instead of once per item.
+    /// Each source is searched only for the items the ones before it left without an author, as
+    /// for one item, so the same files are read and the same problems met. One known difference:
+    /// a file that fails partway through a read (an I/O error) may hide a match found just
+    /// before the failing part when searched for one item; it is `history_unreadable` either way.
+    pub fn authors(&self, items: &[&Leftover]) -> Vec<Option<Author>> {
+        let needles: Vec<Vec<Vec<u8>>> = items
+            .iter()
+            .map(|item| spellings(item.path.as_os_str().as_encoded_bytes()))
+            .collect();
+        let mut found: Vec<Option<Author>> = vec![None; items.len()];
+        let mut pending: Vec<usize> = (0..items.len())
+            .filter(|&i| !needles[i].is_empty())
+            .collect();
         for file in &self.sources.codex_files {
-            if let Some(id) = self.codex_id(file, &needles) {
-                return Some(author(AgentTag::Codex, Some(id)));
+            if pending.is_empty() {
+                break;
             }
+            let ids = self.codex_ids(file, &pending, &needles);
+            for (&i, id) in pending.iter().zip(ids) {
+                found[i] = id.map(|id| author(AgentTag::Codex, Some(id)));
+            }
+            pending.retain(|&i| found[i].is_none());
         }
-        if let Some(id) = self.claude_session(item, &needles) {
-            return Some(author(AgentTag::Claude, Some(id)));
+        if !pending.is_empty() {
+            let mut sessions = ClaudeSessions::new(&pending, &needles);
+            for &i in &pending {
+                found[i] = self
+                    .claude_session(items[i], &needles[i], &mut sessions)
+                    .map(|id| author(AgentTag::Claude, Some(id)));
+            }
+            pending.retain(|&i| found[i].is_none());
         }
-        if let Some(search) = &self.sources.bb_search
-            && let Some(text) = item.path.to_str()
-        {
-            let reviews = self
-                .reviews
-                .get_or_init(|| BRIEF_SIGNATURES.iter().flat_map(|s| search(s)).collect());
-            if let Some(id) = search(text)
+        if let Some(search) = &self.sources.bb_search {
+            for &i in &pending {
+                let Some(text) = items[i].path.to_str() else {
+                    continue;
+                };
+                found[i] = self
+                    .bb_thread(search, text)
+                    .map(|id| author(AgentTag::Bb, Some(id)));
+            }
+            pending.retain(|&i| found[i].is_none());
+        }
+        for i in pending {
+            found[i] = [AgentTag::Codex, AgentTag::Claude, AgentTag::Bb]
                 .into_iter()
-                .find(|id| !reviews.contains(id) && is_valid_conversation_id(AgentTag::Bb, id))
-            {
-                return Some(author(AgentTag::Bb, Some(id)));
-            }
+                .find(|tag| items[i].markers.contains(tag))
+                .map(|tag| author(tag, None));
         }
-        [AgentTag::Codex, AgentTag::Claude, AgentTag::Bb]
-            .into_iter()
-            .find(|tag| item.markers.contains(tag))
-            .map(|tag| author(tag, None))
+        found
     }
 
     fn problem(&self, path: &Path, e: &io::Error) {
-        let problem = unreadable(path, e);
+        self.add_problem(unreadable(path, e));
+    }
+
+    fn add_problem(&self, problem: Problem) {
         let mut problems = self.problems.borrow_mut();
         if !problems.contains(&problem) {
             problems.push(problem);
@@ -241,91 +290,151 @@ impl AuthorFinder {
         }
     }
 
+    // bb
+
+    /// The first bb thread that mentions `text`, is no review and has a valid id. Nothing once
+    /// bb's searches took [`BB_BUDGET`] in all; the first search left out is a problem.
+    fn bb_thread(&self, search: &BbSearch, text: &str) -> Option<String> {
+        let reviews = self.reviews.get_or_init(|| {
+            let mut reviews = HashSet::new();
+            for signature in BRIEF_SIGNATURES {
+                reviews.extend(self.bb_search(search, signature)?);
+            }
+            Some(reviews)
+        });
+        let reviews = reviews.as_ref()?;
+        self.bb_search(search, text)?
+            .into_iter()
+            .find(|id| !reviews.contains(id) && is_valid_conversation_id(AgentTag::Bb, id))
+    }
+
+    /// One bb search, timed against the budget; `None` (and a problem) once it is spent.
+    fn bb_search(&self, search: &BbSearch, text: &str) -> Option<Vec<String>> {
+        if self.bb_spent.get() >= self.bb_budget {
+            self.add_problem(Problem::new(
+                codes::HISTORY_UNREADABLE,
+                format!(
+                    "bb's history search took {} s in all, so the other items' authors were not \
+                     looked up in bb",
+                    self.bb_budget.as_secs_f64()
+                ),
+            ));
+            return None;
+        }
+        let started = Instant::now();
+        let ids = search(text);
+        self.bb_spent.set(self.bb_spent.get() + started.elapsed());
+        Some(ids)
+    }
+
     // Codex
 
-    /// The UUID closest to the first match of any spelling of the path that is followed by one
-    /// and has no brief signature within `SIGNATURE_WINDOW` bytes.
-    fn codex_id(&self, path: &Path, needles: &[Vec<u8>]) -> Option<String> {
-        let file = self.open(path)?;
-        let found = needles.iter().try_fold(None, |found, needle| match found {
-            Some(id) => Ok(Some(id)),
-            None => self.codex_id_for(&file, needle),
-        });
-        match found {
-            Ok(id) => id,
-            Err(e) => {
-                self.problem(path, &e);
-                None
-            }
-        }
+    /// For each of the `pending` items, the UUID closest to the first match in `path` of any
+    /// spelling of its path (in the order of [`spellings`]) that is followed by one and has no
+    /// brief signature within `SIGNATURE_WINDOW` bytes. The file is read once for all of them.
+    fn codex_ids(
+        &self,
+        path: &Path,
+        pending: &[usize],
+        needles: &[Vec<Vec<u8>>],
+    ) -> Vec<Option<String>> {
+        let Some(file) = self.open(path) else {
+            return vec![None; pending.len()];
+        };
+        let wanted = Patterns::of(pending.iter().flat_map(|&i| needles[i].iter()), &[]);
+        let hits = self.matches(&file, &wanted);
+        pending
+            .iter()
+            .map(
+                |&i| match self.codex_id(&file, &needles[i], &wanted, &hits) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.problem(path, &e);
+                        None
+                    }
+                },
+            )
+            .collect()
     }
 
-    fn codex_id_for(&self, file: &File, needle: &[u8]) -> io::Result<Option<String>> {
-        let mut id = None;
-        self.each_match(file, needle, true, |hit| {
-            if signature_near(file, hit, needle.len() as u64)? {
-                return Ok(false);
-            }
-            id = nearest_uuid(file, hit, needle.len() as u64)?;
-            Ok(id.is_some())
-        })?;
-        Ok(id)
-    }
-
-    /// Offset of the first occurrence of `needle` (see [`each_match`](AuthorFinder::each_match)).
-    fn first_match(&self, file: &File, needle: &[u8], whole_path: bool) -> io::Result<Option<u64>> {
-        self.each_match(file, needle, whole_path, |_| Ok(true))
-    }
-
-    /// Calls `found` with the offset of each occurrence of `needle` in order, until it returns
-    /// true; returns that offset. Reads `chunk_size` bytes at a time (plus the needle's length less
-    /// one, so a match starting in the chunk is whole in the read), every match in a read before
-    /// the next, and never past `max_bytes_per_file` (but for the one byte after a match). With
-    /// `whole_path`, a match must not run on into more path characters ("/a/b" vs "/a/bc"): only
-    /// that next byte is checked, as Swift.
-    fn each_match(
+    /// One item's answer from the matches of all: each spelling's matches in order, as a search
+    /// for that spelling alone would meet them; a read that failed ends that search.
+    fn codex_id(
         &self,
         file: &File,
-        needle: &[u8],
-        whole_path: bool,
-        mut found: impl FnMut(u64) -> io::Result<bool>,
-    ) -> io::Result<Option<u64>> {
+        spellings: &[Vec<u8>],
+        wanted: &Patterns,
+        hits: &Hits,
+    ) -> io::Result<Option<String>> {
+        for needle in spellings {
+            let len = needle.len() as u64;
+            for &hit in hits.of(wanted.index(needle)) {
+                if signature_near(file, hit, len)? {
+                    continue;
+                }
+                if let Some(id) = nearest_uuid(file, hit, len)? {
+                    return Ok(Some(id));
+                }
+            }
+            hits.error()?;
+        }
+        Ok(None)
+    }
+
+    /// Every occurrence of every pattern in `file`, in order for each. Reads `chunk_size` bytes at
+    /// a time (plus the longest pattern's length less one, so a match starting in the chunk is
+    /// whole in the read), and never past `max_bytes_per_file` (but for the one byte after a
+    /// match). A path pattern must not run on into more path characters ("/a/b" vs "/a/bc"):
+    /// only that next byte is checked, as Swift. A read that fails ends the search; the matches
+    /// before it are kept with the error.
+    fn matches(&self, file: &File, patterns: &Patterns) -> Hits {
+        let mut hits = Hits {
+            at: vec![Vec::new(); patterns.list.len()],
+            error: None,
+        };
+        if let Err(e) = self.collect(file, patterns, &mut hits.at) {
+            hits.error = Some(e);
+        }
+        hits
+    }
+
+    fn collect(&self, file: &File, patterns: &Patterns, at: &mut [Vec<u64>]) -> io::Result<()> {
+        let (Some(shortest), Some(longest)) = (patterns.shortest(), patterns.longest()) else {
+            return Ok(());
+        };
         let limit = self.max_bytes_per_file;
         let step = self.chunk_size as u64;
         let mut offset = 0;
         while offset < limit {
-            let want = (step + needle.len() as u64 - 1).min(limit - offset) as usize;
+            let want = (step + longest as u64 - 1).min(limit - offset) as usize;
             let chunk = read_at(file, offset, want)?;
-            if chunk.len() < needle.len() {
-                return Ok(None);
+            if chunk.len() < shortest {
+                return Ok(());
             }
             // A match starting in the overlap is the next read's, unless there is none.
             let last = chunk.len() < want || offset + step >= limit;
-            let mut from = 0;
-            while let Some(i) = find(&chunk[from..], needle).map(|i| i + from) {
+            for (index, i) in patterns.find_all(&chunk) {
                 if !last && i as u64 >= step {
-                    break;
-                }
-                from = i + 1;
-                let end = i + needle.len();
-                let next = match chunk.get(end) {
-                    Some(b) => Some(*b),
-                    None => read_at(file, offset + end as u64, 1)?.first().copied(),
-                };
-                if whole_path && next.is_some_and(is_path_char) {
                     continue;
                 }
-                let at = offset + i as u64;
-                if found(at)? {
-                    return Ok(Some(at));
+                if patterns.whole_path[index] {
+                    let end = i + patterns.list[index].len();
+                    let next = match chunk.get(end) {
+                        Some(b) => Some(*b),
+                        None => read_at(file, offset + end as u64, 1)?.first().copied(),
+                    };
+                    if next.is_some_and(is_path_char) {
+                        continue;
+                    }
                 }
+                at[index].push(offset + i as u64);
             }
             if last {
-                return Ok(None);
+                return Ok(());
             }
             offset += step;
         }
-        Ok(None)
+        Ok(())
     }
 
     // Claude Code
@@ -333,33 +442,15 @@ impl AuthorFinder {
     /// The newest session file (by modification time, then name) that mentions the path in any
     /// spelling, holds no brief signature and is named with a valid id; its name is the id. The
     /// project folders named after the item or its main checkout are searched first, as Swift;
-    /// when they give nothing (or there are none), the other folders are.
-    fn claude_session(&self, item: &Leftover, needles: &[Vec<u8>]) -> Option<String> {
-        let root = &self.sources.claude_projects;
-        let entries = match fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-            Err(e) => {
-                self.problem(root, &e);
-                return None;
-            }
-        };
-        let mut folders = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    self.problem(root, &e);
-                    break;
-                }
-            };
-            match fs::symlink_metadata(entry.path()) {
-                Ok(meta) if meta.is_dir() => folders.push(entry.path()),
-                Ok(_) => {}
-                Err(e) => self.problem(&entry.path(), &e),
-            }
-        }
-        folders.sort_by(|a, b| name_bytes(a).cmp(name_bytes(b)));
+    /// when they give nothing (or there are none), the other folders are. Listings and what each
+    /// file holds come from `sessions`, read the first time an item needs them.
+    fn claude_session(
+        &self,
+        item: &Leftover,
+        needles: &[Vec<u8>],
+        sessions: &mut ClaudeSessions,
+    ) -> Option<String> {
+        let folders = sessions.folders(self)?.to_vec();
         let encoded: HashSet<String> = [Some(item.path.as_path()), item.project.as_deref()]
             .into_iter()
             .flatten()
@@ -374,44 +465,27 @@ impl AuthorFinder {
         });
         [matching, others]
             .iter()
-            .find_map(|group| self.newest_session(group, needles))
+            .find_map(|group| self.newest_session(group, needles, sessions))
     }
 
     /// [`claude_session`](AuthorFinder::claude_session) among the sessions in `folders`.
-    fn newest_session(&self, folders: &[PathBuf], needles: &[Vec<u8>]) -> Option<String> {
+    fn newest_session(
+        &self,
+        folders: &[PathBuf],
+        needles: &[Vec<u8>],
+        sessions: &mut ClaudeSessions,
+    ) -> Option<String> {
         let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
         for folder in folders {
-            let entries = match fs::read_dir(folder) {
-                Ok(entries) => entries,
-                Err(e) => {
-                    self.problem(folder, &e);
-                    continue;
-                }
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        self.problem(folder, &e);
-                        break;
-                    }
-                };
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "jsonl") {
-                    let date = fs::symlink_metadata(&path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    candidates.push((date, path));
-                }
-            }
+            candidates.extend(sessions.files_in(self, folder).iter().cloned());
         }
         candidates
             .sort_by(|(da, a), (db, b)| db.cmp(da).then_with(|| name_bytes(a).cmp(name_bytes(b))));
         for (_, path) in candidates {
-            let Some(file) = self.open(&path) else {
+            let Some(scanned) = sessions.scanned(self, &path) else {
                 continue;
             };
-            match self.is_session_of(&file, needles) {
+            match scanned.is_session_of(needles, &sessions.wanted) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
@@ -426,26 +500,236 @@ impl AuthorFinder {
         }
         None
     }
+}
 
-    /// True when the session mentions the path in any spelling and holds no brief signature.
-    fn is_session_of(&self, file: &File, needles: &[Vec<u8>]) -> io::Result<bool> {
+/// What the Claude Code search of one [`AuthorFinder::authors`] call has read so far: the
+/// project folders, each folder's session files, and each file's matches of every item's
+/// spellings and of the brief signatures. Each is read when an item first needs it, so files
+/// are read in the same order as for one item at a time, and problems are met in that order.
+struct ClaudeSessions {
+    /// Every spelling of the items searched here, then the brief signatures.
+    wanted: Patterns,
+    folders: Option<Option<Vec<PathBuf>>>,
+    files: HashMap<PathBuf, Vec<(SystemTime, PathBuf)>>,
+    scanned: HashMap<PathBuf, Option<Rc<Hits>>>,
+}
+
+impl ClaudeSessions {
+    fn new(pending: &[usize], needles: &[Vec<Vec<u8>>]) -> ClaudeSessions {
+        let signatures: Vec<&[u8]> = BRIEF_SIGNATURES.iter().map(|s| s.as_bytes()).collect();
+        ClaudeSessions {
+            wanted: Patterns::of(pending.iter().flat_map(|&i| needles[i].iter()), &signatures),
+            folders: None,
+            files: HashMap::new(),
+            scanned: HashMap::new(),
+        }
+    }
+
+    /// The project folders, sorted by name; `None` when there are none to read.
+    fn folders(&mut self, finder: &AuthorFinder) -> Option<&[PathBuf]> {
+        self.folders
+            .get_or_insert_with(|| project_folders(finder))
+            .as_deref()
+    }
+
+    /// The `.jsonl` files directly in `folder`, with their modification times.
+    fn files_in(&mut self, finder: &AuthorFinder, folder: &Path) -> &[(SystemTime, PathBuf)] {
+        self.files
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| session_files(finder, folder))
+    }
+
+    /// The matches in the session file `path`, read once; `None` when it can't be opened.
+    fn scanned(&mut self, finder: &AuthorFinder, path: &Path) -> Option<Rc<Hits>> {
+        let wanted = &self.wanted;
+        self.scanned
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let file = finder.open(path)?;
+                Some(Rc::new(finder.matches(&file, wanted)))
+            })
+            .clone()
+    }
+}
+
+/// The folders in Claude Code's projects folder, sorted by name; `None` when it doesn't exist or
+/// can't be listed (a problem).
+fn project_folders(finder: &AuthorFinder) -> Option<Vec<PathBuf>> {
+    let root = &finder.sources.claude_projects;
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            finder.problem(root, &e);
+            return None;
+        }
+    };
+    let mut folders = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                finder.problem(root, &e);
+                break;
+            }
+        };
+        match fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => folders.push(entry.path()),
+            Ok(_) => {}
+            Err(e) => finder.problem(&entry.path(), &e),
+        }
+    }
+    folders.sort_by(|a, b| name_bytes(a).cmp(name_bytes(b)));
+    Some(folders)
+}
+
+/// The `.jsonl` files in `folder` with their modification times (the epoch when unreadable); a
+/// folder that can't be listed is a problem.
+fn session_files(finder: &AuthorFinder, folder: &Path) -> Vec<(SystemTime, PathBuf)> {
+    let mut files = Vec::new();
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => {
+            finder.problem(folder, &e);
+            return files;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                finder.problem(folder, &e);
+                break;
+            }
+        };
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            let date = fs::symlink_metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((date, path));
+        }
+    }
+    files
+}
+
+/// The byte strings one history read looks for, each once, with whether each must match a whole
+/// path.
+struct Patterns {
+    list: Vec<Vec<u8>>,
+    whole_path: Vec<bool>,
+    index: HashMap<Vec<u8>, usize>,
+    automaton: Option<AhoCorasick>,
+}
+
+impl Patterns {
+    /// `paths` (whole-path matches) and `plain` strings; an empty one is never looked for (it
+    /// would match nowhere, as a search for it alone).
+    fn of<'a>(paths: impl Iterator<Item = &'a Vec<u8>>, plain: &[&[u8]]) -> Patterns {
+        let mut patterns = Patterns {
+            list: Vec::new(),
+            whole_path: Vec::new(),
+            index: HashMap::new(),
+            automaton: None,
+        };
+        let all = paths
+            .map(|p| (p.as_slice(), true))
+            .chain(plain.iter().map(|p| (*p, false)));
+        for (pattern, whole_path) in all {
+            if pattern.is_empty() || patterns.index.contains_key(pattern) {
+                continue;
+            }
+            patterns.index.insert(pattern.to_vec(), patterns.list.len());
+            patterns.list.push(pattern.to_vec());
+            patterns.whole_path.push(whole_path);
+        }
+        // Without it (it can't be built), each pattern is looked for on its own.
+        patterns.automaton = AhoCorasick::builder()
+            .match_kind(MatchKind::Standard)
+            .build(&patterns.list)
+            .ok();
+        patterns
+    }
+
+    /// Where `pattern` is in the list; `None` for one never looked for.
+    fn index(&self, pattern: &[u8]) -> Option<usize> {
+        self.index.get(pattern).copied()
+    }
+
+    fn shortest(&self) -> Option<usize> {
+        self.list.iter().map(Vec::len).min()
+    }
+
+    fn longest(&self) -> Option<usize> {
+        self.list.iter().map(Vec::len).max()
+    }
+
+    /// Every occurrence of every pattern in `haystack`, overlapping ones too, as (pattern, start).
+    fn find_all(&self, haystack: &[u8]) -> Vec<(usize, usize)> {
+        match &self.automaton {
+            Some(automaton) => automaton
+                .find_overlapping_iter(haystack)
+                .map(|m| (m.pattern().as_usize(), m.start()))
+                .collect(),
+            None => {
+                let mut all = Vec::new();
+                for (index, pattern) in self.list.iter().enumerate() {
+                    let mut from = 0;
+                    while let Some(i) = find(&haystack[from..], pattern).map(|i| i + from) {
+                        all.push((index, i));
+                        from = i + 1;
+                    }
+                }
+                all
+            }
+        }
+    }
+}
+
+/// What one read of a history file found: each pattern's offsets, in order, and the error that
+/// ended the read early, if one did.
+struct Hits {
+    at: Vec<Vec<u64>>,
+    error: Option<io::Error>,
+}
+
+impl Hits {
+    /// The offsets of the pattern at `index` (none for a pattern not looked for).
+    fn of(&self, index: Option<usize>) -> &[u64] {
+        index
+            .and_then(|i| self.at.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The read's error, if it ended early: a search for one pattern that met no answer before it
+    /// would have failed there.
+    fn error(&self) -> io::Result<()> {
+        match &self.error {
+            None => Ok(()),
+            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        }
+    }
+
+    /// True when the session mentions the path in any of `spellings` and holds no brief
+    /// signature, as searching for each in turn would answer: the first spelling found (in
+    /// order) mentions it, and a read error before an answer fails the check.
+    fn is_session_of(&self, spellings: &[Vec<u8>], wanted: &Patterns) -> io::Result<bool> {
         let mut mentioned = false;
-        for needle in needles {
-            if self.first_match(file, needle, true)?.is_some() {
+        for needle in spellings {
+            if !self.of(wanted.index(needle)).is_empty() {
                 mentioned = true;
                 break;
             }
+            self.error()?;
         }
         if !mentioned {
             return Ok(false);
         }
         for signature in BRIEF_SIGNATURES {
-            if self
-                .first_match(file, signature.as_bytes(), false)?
-                .is_some()
-            {
+            if !self.of(wanted.index(signature.as_bytes())).is_empty() {
                 return Ok(false);
             }
+            self.error()?;
         }
         Ok(true)
     }

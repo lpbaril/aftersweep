@@ -1,7 +1,7 @@
 //! Agents' task folders and task clones (port of `matchesTaskName`, `isTaskFolder` and `taskItem`
 //! in `AgentLeftovers.swift`).
 
-use super::dirty::work_facts;
+use super::dirty::work_facts_with;
 use super::worktrees::{bb_marker, blank, record_files_without_repo};
 use super::{Context, Detector, is_rebuildable_name, older_than, record_size};
 use crate::model::{AgentTag, Kind, Leftover, Problem, codes};
@@ -90,7 +90,8 @@ impl Detector {
             None => match ctx.finder.gate() {
                 Err(problem) => item.problems.push(problem),
                 Ok(()) => {
-                    let facts = work_facts(&self.git, path, true, true);
+                    let facts =
+                        work_facts_with(&ctx.git, path, true, true, ctx.finder.remote_refs());
                     item.unpushed = facts.unpushed;
                     item.dirty = facts.dirty;
                     item.ignored_other = facts.ignored_other;

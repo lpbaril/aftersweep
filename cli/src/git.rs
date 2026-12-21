@@ -11,6 +11,8 @@
 //! a run that takes longer is killed with everything it started and reported as failed, never as
 //! an empty answer.
 
+use crate::paths::Identity;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -41,6 +43,16 @@ pub struct Git {
     timeout: Duration,
     private: Arc<PrivateFolder>,
     caps: Arc<OnceLock<GitCaps>>,
+    /// Object formats already read in one scan (see [`Git::for_scan`]); `None`: each run asks.
+    formats: Option<Arc<Mutex<HashMap<FormatKey, &'static str>>>>,
+}
+
+/// Which repository an object-format answer was for: the folder git ran in, by identity (a
+/// folder deleted and made again is another one), and the options that chose the repository.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FormatKey {
+    dir: Identity,
+    options: Vec<OsString>,
 }
 
 /// What one git run produced. `status` is `None` when git was not run, could not be started, was
@@ -150,7 +162,22 @@ impl Git {
             timeout,
             private: Arc::new(PrivateFolder::new().map_err(GitError::PrivateFolder)?),
             caps: Arc::new(OnceLock::new()),
+            formats: None,
         })
+    }
+
+    /// The same runner for one scan: it remembers each repository's object format (see
+    /// `empty_tree`) once read, for the folder and options it was read for, as long as this
+    /// runner or a clone of it lives. A scan asks git about the same checkout a dozen times, and
+    /// the format was read before each. What that accepts: an agent that converts a repository
+    /// to the other format during the scan makes git read the remembered empty tree as a ref, as
+    /// the same change made between the format question and the command always could. A failed
+    /// or unknown answer is never remembered, nor is one for a folder whose identity can't be read.
+    pub fn for_scan(&self) -> Git {
+        Git {
+            formats: Some(Arc::new(Mutex::new(HashMap::new()))),
+            ..self.clone()
+        }
     }
 
     /// Tests only: the same runner, reporting `caps` instead of asking git. Only what `caps()`
@@ -231,9 +258,21 @@ impl Git {
     /// shorter is looked up as a ref first, which the repository controls (a branch named like
     /// the other format's empty tree would become the attribute source). So the object format is
     /// asked first, without `--attr-source` (`rev-parse` reads no attributes), and anything but
-    /// `sha1` or `sha256`, or any failure, refuses the run. Not cached: each run asks again.
+    /// `sha1` or `sha256`, or any failure, refuses the run. Each run asks again, except in a
+    /// runner made by [`for_scan`](Git::for_scan), which keeps the answers it got.
     fn empty_tree(&self, args: &[&OsStr], dir: &Path) -> Result<&'static str, GitOutput> {
         let mut probe = repo_options(args);
+        let key = self.formats.as_ref().and_then(|_| {
+            Some(FormatKey {
+                dir: Identity::of(dir).ok()?,
+                options: probe.iter().map(|o| o.to_os_string()).collect(),
+            })
+        });
+        if let (Some(formats), Some(key)) = (&self.formats, &key)
+            && let Some(tree) = lock(formats).get(key)
+        {
+            return Ok(tree);
+        }
         probe.extend([OsStr::new("rev-parse"), OsStr::new("--show-object-format")]);
         let mut out = self.launch(None, &probe, dir);
         if !out.ok() {
@@ -241,14 +280,20 @@ impl Git {
             out.out.clear();
             return Err(out);
         }
-        match out.out.trim_ascii() {
-            b"sha1" => Ok(EMPTY_TREE_SHA1),
-            b"sha256" => Ok(EMPTY_TREE_SHA256),
-            other => Err(GitOutput::refused(&format!(
-                "unknown repository object format: {}",
-                String::from_utf8_lossy(other)
-            ))),
+        let tree = match out.out.trim_ascii() {
+            b"sha1" => EMPTY_TREE_SHA1,
+            b"sha256" => EMPTY_TREE_SHA256,
+            other => {
+                return Err(GitOutput::refused(&format!(
+                    "unknown repository object format: {}",
+                    String::from_utf8_lossy(other)
+                )));
+            }
+        };
+        if let (Some(formats), Some(key)) = (&self.formats, key) {
+            lock(formats).insert(key, tree);
         }
+        Ok(tree)
     }
 
     /// Options that come before every command. Command-line `-c` beats the repository's own config.
@@ -430,6 +475,14 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration, name: &str) -
     result
 }
 
+/// The guarded value, also after a thread panicked holding it: a map of answers git gave is never
+/// half-written by a panic.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The global options at the start of `args` (`-C`, `--git-dir`, `-c` and the like, with their
 /// values): they choose the repository, so the object-format check must see them too.
 fn repo_options<'a>(args: &[&'a OsStr]) -> Vec<&'a OsStr> {
@@ -577,8 +630,11 @@ enum Waited {
     Unknown,
 }
 
-/// Waits for `child` to exit until `deadline`, without reaping it.
+/// Waits for `child` to exit until `deadline`, without reaping it. Looks every millisecond for
+/// the first 100 ms (most git runs of a scan take a few milliseconds, and a longer sleep is time
+/// the scan only waits), then less and less often, down to every 50 ms.
 fn wait_until(child: &mut Child, deadline: Instant) -> Waited {
+    let started = Instant::now();
     let mut step = Duration::from_millis(1);
     loop {
         match has_exited(child) {
@@ -591,7 +647,9 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Waited {
             return Waited::Running;
         }
         thread::sleep(step.min(deadline - now));
-        step = (step * 2).min(Duration::from_millis(50));
+        if now - started >= Duration::from_millis(100) {
+            step = (step * 2).min(Duration::from_millis(50));
+        }
     }
 }
 

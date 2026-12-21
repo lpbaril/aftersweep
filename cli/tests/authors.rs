@@ -798,3 +798,180 @@ fn classify_carries_unreadable_history() {
         found.problems
     );
 }
+
+/// Many items looked up together get exactly what each gets alone: Codex matches (some next to a
+/// review, one only as the start of a longer path, one Windows spelling), Claude sessions (in a
+/// project folder named after one item, elsewhere, a review), bb, markers and nothing; for many
+/// chunk sizes, so matches of paths of different lengths land on every chunk edge.
+#[test]
+fn many_items_together_get_what_each_gets_alone() {
+    let tmp = TempDir::new().unwrap();
+    let far = vec![b' '; 70 << 10];
+    let ids: Vec<String> = (0..8)
+        .map(|n| format!("019e9d06-0bb7-7df2-9f4f-1a8cdd21e7e{n}"))
+        .collect();
+    let codex_a = file(
+        tmp.path(),
+        "codex/state_a.sqlite",
+        &[
+            b"{\"cwd\":\"/u/p/one\"} ",
+            ids[0].as_bytes(),
+            b" filler filler /u/p/twoX /u/p/two-longer ",
+            ids[1].as_bytes(),
+            // Past the signature window of everything else.
+            &far,
+            review_brief(BRIEF_SIGNATURE, "/u/p/three").as_bytes(),
+            ids[2].as_bytes(),
+            &far,
+            br"C:\\u\\p\\win ",
+            ids[3].as_bytes(),
+        ],
+    );
+    let codex_b = file(
+        tmp.path(),
+        "codex/thread_history_b.sqlite",
+        &[b"/u/p/three ", ids[4].as_bytes(), b" /u/p/one"],
+    );
+    let projects = tmp.path().join("projects");
+    let four = file(
+        &projects,
+        &format!("-u-p-four/{}.jsonl", ids[5]),
+        &[&json_line("work in /u/p/four now")],
+    );
+    let elsewhere = file(
+        &projects,
+        &format!("-other/{}.jsonl", ids[6]),
+        &[&json_line("cd /u/p/five && make; /u/p/four too")],
+    );
+    let review = file(
+        &projects,
+        &format!("-other/{}.jsonl", ids[7]),
+        &[&json_line(&review_brief(BRIEF_SIGNATURE, "/u/p/six"))],
+    );
+    set_mtime(&four, 1_000);
+    set_mtime(&elsewhere, 3_000);
+    set_mtime(&review, 2_000);
+    let items = [
+        item("/u/p/one", &[], None),
+        item("/u/p/two", &[AgentTag::Claude], None),
+        item("/u/p/three", &[], None),
+        item(r"C:\u\p\win", &[], None),
+        item("/u/p/four", &[], Some("/u/p")),
+        item("/u/p/five", &[AgentTag::Bb], None),
+        item("/u/p/six", &[AgentTag::Codex], None),
+        item("/u/p/seven", &[], None),
+        item("/u/p/nothing", &[], None),
+        item("", &[AgentTag::Codex], None),
+    ];
+    let search = bb(|text: &str| {
+        if text == "/u/p/seven" {
+            strings(&["bb-thread-7"])
+        } else {
+            Vec::new()
+        }
+    });
+    let sources = sources(vec![codex_a, codex_b], projects, search);
+    let refs: Vec<&Leftover> = items.iter().collect();
+    let sizes = (1..=40).chain([63, 64, 65, 127, 4096, aftersweep_core::authors::CHUNK_SIZE]);
+    for chunk in sizes {
+        let finder = || AuthorFinder::new(sources.clone()).with_limits(1 << 20, chunk);
+        let alone: Vec<Option<Author>> = items.iter().map(|i| finder().author(i)).collect();
+        let together = finder().authors(&refs);
+        assert_eq!(together, alone, "chunk size {chunk}");
+    }
+    // What they are, for the record (and so a bug in both can't hide).
+    let found = AuthorFinder::new(sources.clone()).authors(&refs);
+    let conversation = |i: usize| found[i].as_ref().and_then(|a| a.conversation_id.clone());
+    assert_eq!(conversation(0).as_deref(), Some(ids[0].as_str()));
+    assert_eq!(
+        found[1].as_ref().map(|a| (a.agent, a.matched)),
+        Some((AgentTag::Claude, false))
+    );
+    assert_eq!(conversation(2).as_deref(), Some(ids[4].as_str()));
+    assert_eq!(conversation(3).as_deref(), Some(ids[3].as_str()));
+    assert_eq!(conversation(4).as_deref(), Some(ids[5].as_str()));
+    assert_eq!(conversation(5).as_deref(), Some(ids[6].as_str()));
+    assert_eq!(
+        found[6].as_ref().map(|a| (a.agent, a.matched)),
+        Some((AgentTag::Codex, false))
+    );
+    assert_eq!(conversation(7).as_deref(), Some("bb-thread-7"));
+    assert_eq!(found[8], None);
+    assert_eq!(found[9], None);
+}
+
+/// A file that a search for many items is limited in reads no further for any of them.
+#[test]
+fn many_items_together_respect_the_read_limit() {
+    let tmp = TempDir::new().unwrap();
+    let late = file(
+        tmp.path(),
+        "state_late.sqlite",
+        &[&[b' '; 300], b"/a/late ", ID.as_bytes(), b" /a/early"],
+    );
+    let early = file(
+        tmp.path(),
+        "state_early.sqlite",
+        &[b"/a/early ", ID.as_bytes()],
+    );
+    let items = [item("/a/late", &[], None), item("/a/early", &[], None)];
+    let refs: Vec<&Leftover> = items.iter().collect();
+    let found = AuthorFinder::new(sources(vec![late, early], tmp.path().join("none"), None))
+        .with_limits(200, 64)
+        .authors(&refs);
+    assert_eq!(found[0], None, "beyond the limit");
+    assert_eq!(
+        found[1].as_ref().and_then(|a| a.conversation_id.as_deref()),
+        Some(ID)
+    );
+}
+
+/// bb's searches stop once they took the budget in all: the items left get their markers, and a
+/// scan-level problem says bb was not asked about them.
+#[test]
+fn bb_searches_stop_when_their_time_is_spent() {
+    let tmp = TempDir::new().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let search = bb(move |text: &str| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(40));
+        if BRIEF_SIGNATURES.contains(&text) {
+            Vec::new()
+        } else {
+            strings(&["bb-thread"])
+        }
+    });
+    let items: Vec<Leftover> = (0..20)
+        .map(|n| item(&format!("/u/p/w{n}"), &[AgentTag::Claude], None))
+        .collect();
+    let refs: Vec<&Leftover> = items.iter().collect();
+    let finder = AuthorFinder::new(sources(vec![], tmp.path().join("none"), search))
+        .with_bb_budget(Duration::from_millis(200));
+    let found = finder.authors(&refs);
+    let asked = calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(asked < 20, "bb was asked {asked} times");
+    assert_eq!(
+        found[0].as_ref().map(|a| (a.agent, a.matched)),
+        Some((AgentTag::Bb, true))
+    );
+    let last = found[19].as_ref().unwrap();
+    assert_eq!((last.agent, last.matched), (AgentTag::Claude, false));
+    let problems = finder.problems();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].code, codes::HISTORY_UNREADABLE);
+    assert!(problems[0].text.contains("bb"), "{}", problems[0].text);
+}
+
+/// When the budget runs out before the review threads could all be asked for, bb gives no
+/// author at all: an unknown review must not pass for an author.
+#[test]
+fn bb_gives_no_author_when_reviews_could_not_be_asked() {
+    let tmp = TempDir::new().unwrap();
+    let search = bb(|_text: &str| strings(&["maybe-a-review"]));
+    let only = item("/u/p/w", &[], None);
+    let finder = AuthorFinder::new(sources(vec![], tmp.path().join("none"), search))
+        .with_bb_budget(Duration::ZERO);
+    assert_eq!(finder.author(&only), None);
+    assert_eq!(finder.problems().len(), 1);
+}

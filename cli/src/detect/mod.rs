@@ -167,13 +167,15 @@ impl Detector {
         for path in &candidates.paths {
             match self.classify_in(&ctx, path) {
                 Some(Found::Listed(mut item)) => {
-                    self.fill_details(&ctx, &mut item);
+                    self.check_in_use(&ctx, &mut item);
                     found.push(item);
                 }
                 Some(Found::Refused(kept)) => protected.push(kept),
                 None => {}
             }
         }
+        // After the loop, so each history file is read once for every item.
+        self.find_authors(&ctx, &mut found);
         protected.sort_by(|a, b| {
             let size = |p: &Protected| p.refused.as_ref().and_then(|i| i.size).unwrap_or(0);
             size(b)
@@ -234,7 +236,8 @@ impl Detector {
     }
 
     /// The leftover at `path` as [`scan`](Detector::scan) would list it (the same checks, run
-    /// again for this one path, through the same [`fill_details`](Detector::fill_details)), or
+    /// again for this one path, through the same [`check_in_use`](Detector::check_in_use) and
+    /// [`find_authors`](Detector::find_authors)), or
     /// `None` when the scan wouldn't list it: also when design rule 6 refuses it. A link or reparse
     /// point is never one. The one difference: the scan-level problems met while checking it
     /// (`process_unreadable`, `history_unreadable`) are also put on the item, since a single-path
@@ -250,7 +253,8 @@ impl Detector {
             Found::Listed(item) => item,
             Found::Refused(_) => return None,
         };
-        self.fill_details(&ctx, &mut item);
+        self.check_in_use(&ctx, &mut item);
+        self.find_authors(&ctx, std::slice::from_mut(&mut item));
         let unread_processes: Vec<Problem> = ctx
             .processes
             .get()
@@ -365,12 +369,15 @@ impl Detector {
         for problem in guard.problems() {
             problems.add(problem.clone());
         }
-        let finder = WorktreeFinder::new(self.git.clone(), repo_paths);
+        // One runner for this scan: it reads each checkout's object format once.
+        let git = self.git.for_scan();
+        let finder = WorktreeFinder::new(git.clone(), repo_paths);
         let histories = self
             .histories
             .clone()
             .unwrap_or_else(|| HistorySources::live(&home));
         Context {
+            git,
             home_id: Identity::of(&home).ok(),
             home,
             roots,
@@ -397,7 +404,7 @@ impl Detector {
         let verdict = protect::check_candidate(
             &ctx.guard,
             &self.limits,
-            &self.git,
+            &ctx.git,
             ctx.finder.gate(),
             &mut item,
         );
@@ -419,18 +426,22 @@ impl Detector {
         })
     }
 
-    /// For an item that stays listed: whether something is working in it (design rule 9) and who
-    /// made it (design rule 12). The one place both `scan` and `classify` decide them, so the two
-    /// can't drift. Design rule 9: a process whose working folder can't be read is reported (a
-    /// scan-level `process_unreadable`), it doesn't make the item unknown; only a process list
-    /// that can't be taken at all does. Refused candidates and `is_protected` don't need either.
-    fn fill_details(&self, ctx: &Context, item: &mut Leftover) {
-        self.check_in_use(ctx, item);
-        item.author = ctx.authors.author(item);
+    /// Who made the items that stay listed (design rule 12), all at once: each history file is
+    /// read once for all of them. With [`check_in_use`](Detector::check_in_use), the one place
+    /// both `scan` and `classify` decide an item's details, so the two can't drift. Refused
+    /// candidates and `is_protected` don't need either.
+    fn find_authors(&self, ctx: &Context, items: &mut [Leftover]) {
+        let authors = ctx.authors.authors(&items.iter().collect::<Vec<_>>());
+        for (item, author) in items.iter_mut().zip(authors) {
+            item.author = author;
+        }
     }
 
-    /// Whether something is working in `item` (design rule 9), with git's locks read from the
-    /// item's real admin folder. When that folder can't be found the item is never idle.
+    /// For an item that stays listed: whether something is working in it (design rule 9), with
+    /// git's locks read from the item's real admin folder. When that folder can't be found the
+    /// item is never idle. Design rule 9: a process whose working folder can't be read is
+    /// reported (a scan-level `process_unreadable`), it doesn't make the item unknown; only a
+    /// process list that can't be taken at all does.
     fn check_in_use(&self, ctx: &Context, item: &mut Leftover) {
         let (dirs, _) = ctx.processes.get_or_init(|| {
             let (dirs, problems) = (self.processes)();
@@ -534,6 +545,8 @@ impl Detector {
 /// What one scan or classification found once: roots, main checkouts, the worktree finder, and the
 /// problems met so far.
 pub(crate) struct Context {
+    /// This scan's git runner ([`Git::for_scan`]).
+    git: Git,
     home: PathBuf,
     home_id: Option<Identity>,
     roots: Vec<PathBuf>,

@@ -1,7 +1,7 @@
 //! Linked worktrees and orphaned worktree folders (port of `worktrees(of:)`, `worktreeItem`,
 //! `orphanItem`, `orphanProblem` and their helpers in `AgentLeftovers.swift`).
 
-use super::dirty::work_facts;
+use super::dirty::{RemoteRefChecks, work_facts_with};
 use super::{
     WORKTREE_DIRS, git_failed, git_gate, is_rebuildable_name, path_from_git, read_small_file,
     record_size, run,
@@ -101,11 +101,17 @@ fn parse_worktree_list(out: &[u8]) -> Option<Vec<WorktreeEntry>> {
 /// [`WorktreeFinder`], which reads each once.
 pub fn inspect_worktree(git: &Git, path: &Path) -> Leftover {
     let listed = git_gate(git).and_then(|()| list_worktrees(git, path));
-    inspect_listed(git, path, listed)
+    inspect_listed(git, path, listed, &RemoteRefChecks::default())
 }
 
-/// [`inspect_worktree`] with git's list (from inside `path`) already read.
-fn inspect_listed(git: &Git, path: &Path, listed: Result<Vec<WorktreeEntry>, Problem>) -> Leftover {
+/// [`inspect_worktree`] with git's list (from inside `path`) already read, and the remote-tracking
+/// ref checks done so far in this scan.
+fn inspect_listed(
+    git: &Git,
+    path: &Path,
+    listed: Result<Vec<WorktreeEntry>, Problem>,
+    checks: &RemoteRefChecks,
+) -> Leftover {
     let mut item = blank(path, Kind::Worktree);
     match listed {
         Err(problem) => item.problems.push(problem),
@@ -132,7 +138,7 @@ fn inspect_listed(git: &Git, path: &Path, listed: Result<Vec<WorktreeEntry>, Pro
                     "git does not list this folder as a linked worktree; ask the user",
                 )),
             }
-            let facts = work_facts(git, path, false, false);
+            let facts = work_facts_with(git, path, false, false, checks);
             item.unpushed = facts.unpushed;
             item.dirty = facts.dirty;
             item.ignored_other = facts.ignored_other;
@@ -152,6 +158,8 @@ pub struct WorktreeFinder {
     gate: OnceLock<Result<(), Problem>>,
     lists: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, Problem>>>,
     noted: Mutex<Vec<Problem>>,
+    /// The remote-tracking ref checks done so far, shared by the worktrees of one repository.
+    remote_refs: RemoteRefChecks,
 }
 
 impl WorktreeFinder {
@@ -163,7 +171,13 @@ impl WorktreeFinder {
             gate: OnceLock::new(),
             lists: Mutex::new(HashMap::new()),
             noted: Mutex::new(Vec::new()),
+            remote_refs: RemoteRefChecks::default(),
         }
+    }
+
+    /// The remote-tracking ref checks done so far in this scan.
+    pub(crate) fn remote_refs(&self) -> &RemoteRefChecks {
+        &self.remote_refs
     }
 
     /// Scan-level problems met while classifying: folders git lists as worktrees of a repo but
@@ -218,7 +232,7 @@ impl WorktreeFinder {
                             let mut lists = self.lists.lock().unwrap();
                             lists.entry(repo.clone()).or_insert(Ok(all.clone()));
                         }
-                        inspect_listed(&self.git, path, inside)
+                        inspect_listed(&self.git, path, inside, &self.remote_refs)
                     }
                     _ => match self.orphan_item(path, Some(inside.is_ok())) {
                         Some(item) => item,

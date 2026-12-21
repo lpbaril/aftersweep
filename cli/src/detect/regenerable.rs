@@ -63,14 +63,14 @@ impl Detector {
         // `check-ignore` and `ls-files` read the ignore rules and index of the folder git takes
         // as the checkout: one its own config redirects (`core.worktree`, `core.bare`) or that
         // git doesn't name as itself is not this one, so nothing it says is trusted here.
-        if let Err(problem) = checkout_reads_itself(&self.git, repo) {
+        if let Err(problem) = checkout_reads_itself(&ctx.git, repo) {
             not_checked(problem);
             return None;
         }
         // The ignore rules alone: by default git calls a folder holding tracked files not
         // ignored, which would hide this case instead of reporting it.
         let ignored = run(
-            &self.git,
+            &ctx.git,
             repo,
             &["check-ignore", "-q", "--no-index", "--", name],
         );
@@ -89,7 +89,7 @@ impl Detector {
         item.unpushed = Some(0);
         item.has_stash = Some(false);
         item.ignored_other = Some(Vec::new());
-        let tracked = run(&self.git, repo, &["ls-files", "-z", "--", name]);
+        let tracked = run(&ctx.git, repo, &["ls-files", "-z", "--", name]);
         if !tracked.ok() {
             item.problems.push(git_failed("ls-files", &tracked));
         } else if let Some(first) = nul_fields(&tracked.out).into_iter().find(|f| !f.is_empty()) {

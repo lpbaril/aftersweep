@@ -11,7 +11,7 @@ use super::{
 use crate::git::{Git, GitOutput, nul_fields};
 use crate::model::{Problem, codes};
 use crate::paths;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -55,13 +55,41 @@ pub fn dirty_files(git: &Git, dir: &Path) -> Result<Vec<PathBuf>, Problem> {
 /// costs one timeout per item, not one per command. Re-checks git's version on every call: a scan
 /// goes through [`WorktreeFinder`](super::worktrees::WorktreeFinder), which asks once.
 pub fn work_facts(git: &Git, dir: &Path, all_branches: bool, stash: bool) -> WorkFacts {
+    work_facts_with(git, dir, all_branches, stash, &RemoteRefChecks::default())
+}
+
+/// [`work_facts`], with the remote-tracking ref checks already done in this scan taken from
+/// `checks` (and new ones kept there).
+pub(crate) fn work_facts_with(
+    git: &Git,
+    dir: &Path,
+    all_branches: bool,
+    stash: bool,
+    checks: &RemoteRefChecks,
+) -> WorkFacts {
     let mut f = WorkFacts::default();
     if let Err(problem) = git_gate(git) {
         f.problems.push(problem);
         return f;
     }
-    let _ = facts(git, dir, all_branches, stash, &mut f);
+    let _ = facts(git, dir, all_branches, stash, checks, &mut f);
     f
+}
+
+/// What [`verify_remote_refs`] found for each repository in one scan: the problems it added. The
+/// remote-tracking refs and their reflogs live in the repository's shared git folder, so every
+/// worktree of it gets the same answer. Keyed by that folder's identity, the remotes used and how
+/// the refs are stored; a check a timeout stopped is never kept.
+#[derive(Default)]
+pub(crate) struct RemoteRefChecks {
+    done: std::sync::Mutex<HashMap<RemoteRefKey, Vec<Problem>>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RemoteRefKey {
+    common_dir: paths::Identity,
+    remotes: Vec<String>,
+    reftable: bool,
 }
 
 /// Returned once a git run timed out: everything after it is left unknown.
@@ -88,6 +116,7 @@ fn facts(
     dir: &Path,
     all_branches: bool,
     stash: bool,
+    checks: &RemoteRefChecks,
     f: &mut WorkFacts,
 ) -> Result<(), TimedOut> {
     // Reading config and the git folders' names executes nothing; everything after needs them.
@@ -99,7 +128,7 @@ fn facts(
         }
     };
     f.problems.extend(info.hidden.iter().cloned());
-    unpushed(git, dir, &info, all_branches, f)?;
+    unpushed(git, dir, &info, all_branches, checks, f)?;
 
     // `status` (filters) and the stash listing could run the repository's commands: neither runs
     // when the config check refuses.
@@ -138,6 +167,7 @@ fn unpushed(
     dir: &Path,
     info: &RepoInfo,
     all_branches: bool,
+    checks: &RemoteRefChecks,
     f: &mut WorkFacts,
 ) -> Result<(), TimedOut> {
     let remotes: Vec<&String> = info
@@ -199,8 +229,53 @@ fn unpushed(
     }
 
     if !remotes.is_empty() {
-        verify_remote_refs(git, dir, info, &remotes, f)?;
+        verify_remote_refs_once(git, dir, info, &remotes, checks, f)?;
     }
+    Ok(())
+}
+
+/// [`verify_remote_refs`], or the problems it gave for the same repository, remotes and ref store
+/// earlier in this scan. The check of this worktree's own config (R16e) is never skipped.
+fn verify_remote_refs_once(
+    git: &Git,
+    dir: &Path,
+    info: &RepoInfo,
+    remotes: &[&String],
+    checks: &RemoteRefChecks,
+    f: &mut WorkFacts,
+) -> Result<(), TimedOut> {
+    let key = match (&info.worktree_extension, &info.ref_storage) {
+        (None, Ok(reftable)) => paths::Identity::of(&info.common_dir)
+            .ok()
+            .map(|common_dir| RemoteRefKey {
+                common_dir,
+                remotes: remotes.iter().map(|r| r.to_string()).collect(),
+                reftable: *reftable,
+            }),
+        _ => None,
+    };
+    let Some(key) = key else {
+        return verify_remote_refs(git, dir, info, remotes, f);
+    };
+    let done = |checks: &RemoteRefChecks| {
+        checks
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+    };
+    if let Some(problems) = done(checks) {
+        f.problems.extend(problems);
+        return Ok(());
+    }
+    let before = f.problems.len();
+    verify_remote_refs(git, dir, info, remotes, f)?;
+    checks
+        .done
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, f.problems[before..].to_vec());
     Ok(())
 }
 
