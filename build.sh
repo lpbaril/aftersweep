@@ -5,8 +5,8 @@
 #   --release  builds for Apple Silicon and Intel, and zips the app as dist/Aftersweep-<version>.zip
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=1.1.2
-BUILD_NUMBER=4
+VERSION=1.1.3
+BUILD_NUMBER=5
 INSTALL=0; RELEASE=0
 for arg in "$@"; do
   case "$arg" in
