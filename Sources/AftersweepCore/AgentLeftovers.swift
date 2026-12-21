@@ -106,19 +106,86 @@ public struct AgentLeftoverDetector {
         processDirectories(lsof: URL(fileURLWithPath: "/usr/sbin/lsof"), timeout: 30)
     }
 
+    /// At most this many readings of one lsof name are tried (each `^` that may stand for a control character
+    /// starts another); a name with more can't be read back, and the check is then unknown.
+    static let maxLsofReadings = 64
+
+    /// lsof's `n` lines, with its escapes read back. Every reading of every name is listed (a candidate is in use
+    /// if any of them is in it); a name that can't be read back makes the whole answer unknown.
     static func processDirectories(lsof: URL, timeout: TimeInterval) -> [String]? {
         let p = Process()
         p.executableURL = lsof
         p.arguments = ["-a", "-d", "cwd", "-Fn"]
+        // In other locales lsof prints bytes from 0x80 raw; in C it writes them as \xNN, read back below.
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "C"
+        p.environment = env
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
         p.standardInput = FileHandle.nullDevice
         let r = GitRunner.launch(p, out: out, err: err, timeout: timeout)
         guard !r.timedOut, r.status == 0 else { return nil }
-        let dirs = String(decoding: r.out, as: UTF8.self).split(separator: "\n")
-            .filter { $0.hasPrefix("n") }.map { String($0.dropFirst()) }
+        var dirs: [String] = [], seen: Set<[UInt8]> = []
+        for line in r.out.split(separator: UInt8(ascii: "\n")) where line.first == UInt8(ascii: "n") && line.count > 1 {
+            guard let readings = lsofReadings(Array(line.dropFirst())) else { return nil }
+            for reading in readings where seen.insert(reading).inserted {
+                dirs.append(String(decoding: reading, as: UTF8.self))
+            }
+        }
         return dirs.isEmpty ? nil : dirs   // lsof itself has a working folder: none listed means it didn't work
+    }
+
+    /// The names (raw bytes) one lsof name can stand for, as the CLI's `lsof_readings` reads them. With `LC_ALL=C`
+    /// lsof prints `\\` for `\`; `\n`, `\t`, `\r`, `\b` and `\f` for those characters; `\xNN` for every other byte it
+    /// won't print (0x7f, and from 0x80 but 0xff); `^@` to `^_` for the other control characters and `^?` for 0xff
+    /// (`safepup` in lsof's `lib/misc.c`); but a literal `^` as itself. So `^c` is either that byte (decoding goes on
+    /// after `c`) or a literal `^` (decoding goes on AT `c`, which may start an escape: `^\\` is `^` and `\`).
+    /// Every reading is followed to the end; one that meets an escape lsof doesn't write (or one cut off at the end)
+    /// is not a reading. nil when no reading is left, or there would be more than `maxLsofReadings`.
+    static func lsofReadings(_ text: [UInt8]) -> [[UInt8]]? {
+        let backslash = UInt8(ascii: "\\"), caret = UInt8(ascii: "^"), question = UInt8(ascii: "?")
+        let named: [UInt8: UInt8] = [backslash: backslash, UInt8(ascii: "n"): 0x0a, UInt8(ascii: "t"): 0x09,
+                                     UInt8(ascii: "r"): 0x0d, UInt8(ascii: "b"): 0x08, UInt8(ascii: "f"): 0x0c]
+        func hex(_ c: UInt8) -> UInt8? {
+            switch c {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): return c - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): return c - UInt8(ascii: "a") + 10
+            case UInt8(ascii: "A")...UInt8(ascii: "F"): return c - UInt8(ascii: "A") + 10
+            default: return nil
+            }
+        }
+        var readings: [[UInt8]] = []
+        var started = 1
+        var pending: [(Int, [UInt8])] = [(0, [])]
+        reading: while let (start, prefix) = pending.popLast() {
+            var i = start, bytes = prefix
+            while i < text.count {
+                let c = text[i]
+                if c == backslash {
+                    guard i + 1 < text.count else { continue reading }   // cut off: not a reading
+                    if let byte = named[text[i + 1]] {
+                        bytes.append(byte); i += 2
+                    } else if text[i + 1] == UInt8(ascii: "x"), i + 3 < text.count, let hi = hex(text[i + 2]),
+                              let lo = hex(text[i + 3]) {
+                        bytes.append(hi << 4 | lo); i += 4
+                    } else {
+                        continue reading   // lsof never writes this: not a reading
+                    }
+                } else if c == caret, i + 1 < text.count,
+                          (UInt8(ascii: "@")...UInt8(ascii: "_")).contains(text[i + 1]) || text[i + 1] == question {
+                    started += 1
+                    if started > maxLsofReadings { return nil }
+                    let n = text[i + 1]
+                    pending.append((i + 2, bytes + [n == question ? 0xff : n - 0x40]))   // the control reading
+                    bytes.append(caret); i += 1                                          // the literal one, at c
+                } else {
+                    bytes.append(c); i += 1
+                }
+            }
+            readings.append(bytes)
+        }
+        return readings.isEmpty ? nil : readings
     }
 
     // MARK: Paths
