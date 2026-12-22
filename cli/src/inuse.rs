@@ -195,8 +195,9 @@ fn lsof_readings(text: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// The working folders of the processes `uid` owns, from a `/proc`-like folder (`proc_root` is
 /// injectable for tests). A process that ended while listing is ignored; one whose working folder
-/// can't be read for another reason is a problem naming its pid. Unknown when `proc_root` can't be
-/// listed, or no process could be read.
+/// can't be read for another reason is a problem naming its pid, unless it is one of the login
+/// services every login has (`login_service`). Unknown when `proc_root` can't be listed, or no
+/// process could be read.
 #[cfg(unix)]
 pub fn proc_dirs(proc_root: &Path, uid: u32) -> (ProcessDirs, Vec<Problem>) {
     use std::os::unix::fs::MetadataExt;
@@ -245,6 +246,7 @@ pub fn proc_dirs(proc_root: &Path, uid: u32) -> (ProcessDirs, Vec<Problem>) {
         match fs::read_link(entry.path().join("cwd")) {
             Ok(cwd) => dirs.push(cwd),
             Err(e) if vanished(&e) => {}
+            Err(_) if login_service(proc_root, pid, uid) => {}
             Err(e) => problems.push(unreadable("cwd", &e)),
         }
     }
@@ -258,6 +260,53 @@ pub fn proc_dirs(proc_root: &Path, uid: u32) -> (ProcessDirs, Vec<Problem>) {
     dirs.sort();
     dirs.dedup();
     (ProcessDirs::Known(dirs), problems)
+}
+
+/// Whether `pid` (a process of `uid` whose working folder can't be read) is a service that comes
+/// with the login itself. Linux hides these processes' folders even from their owner, and they
+/// never work in a project:
+///
+/// - `systemd --user` and its helper `(sd-pam)`: alone in the user manager's own control group,
+///   `…/user@<uid>.service/init.scope` (everything the manager starts is in another one);
+/// - the unprivileged half of an ssh login: `sshd-session` (`sshd` before OpenSSH 9.8), started by
+///   the ssh server's half that runs as root.
+///
+/// A name alone proves nothing. When any of this can't be read or doesn't fit, the answer is no
+/// and the process is reported.
+#[cfg(unix)]
+fn login_service(proc_root: &Path, pid: &str, uid: u32) -> bool {
+    let read = |pid: &str, file: &str| fs::read_to_string(proc_root.join(pid).join(file)).ok();
+    let ssh = |name: &str| matches!(name, "sshd-session" | "sshd");
+    let Some(name) = read(pid, "comm") else {
+        return false;
+    };
+    match name.trim_end_matches('\n') {
+        "systemd" | "(sd-pam)" => {
+            let manager = format!("/user@{uid}.service/init.scope");
+            read(pid, "cgroup").is_some_and(|groups| {
+                // `<id>:<controllers>:<path>`: systemd's own hierarchy is `0::` (cgroup v2) or
+                // `name=systemd` (v1).
+                groups.lines().any(|line| {
+                    let mut parts = line.splitn(3, ':').skip(1);
+                    matches!(parts.next(), Some("" | "name=systemd"))
+                        && parts.next().is_some_and(|path| path.ends_with(&manager))
+                })
+            })
+        }
+        name if ssh(name) => {
+            let field = |status: &str, key: &str, column: usize| {
+                let line = status.lines().find_map(|line| line.strip_prefix(key))?;
+                line.split_whitespace().nth(column).map(str::to_string)
+            };
+            let Some(parent) = read(pid, "status").and_then(|s| field(&s, "PPid:", 0)) else {
+                return false;
+            };
+            // The second `Uid:` column is the effective user.
+            read(&parent, "status").and_then(|s| field(&s, "Uid:", 1)) == Some("0".to_string())
+                && read(&parent, "comm").is_some_and(|name| ssh(name.trim_end_matches('\n')))
+        }
+        _ => false,
+    }
 }
 
 /// A process that ended: its `/proc` entry is gone (`ENOENT`) or no longer has one (`ESRCH`).

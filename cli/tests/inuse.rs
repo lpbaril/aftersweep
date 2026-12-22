@@ -230,6 +230,120 @@ fn unreadable_process_is_reported_not_ignored() {
     assert_eq!(in_use(&other, &known, &clock, None), InUse::No);
 }
 
+/// A fake `/proc/<pid>` whose working folder can't be read, with what else Linux says about it.
+#[cfg(unix)]
+fn hidden_process(proc_root: &Path, pid: u32, comm: &str, parent: u32, uid: u32, cgroup: &str) {
+    let dir = proc_root.join(pid.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("cwd"), "not a link").unwrap();
+    fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+    let status = format!("Name:\t{comm}\nPPid:\t{parent}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+    fs::write(dir.join("status"), status).unwrap();
+    fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+}
+
+/// The pids named by the problems, in order.
+#[cfg(unix)]
+fn reported(problems: &[Problem]) -> Vec<u32> {
+    let mut pids: Vec<u32> = problems
+        .iter()
+        .map(|p| {
+            assert_eq!(p.code, codes::PROCESS_UNREADABLE);
+            let rest = p.text.split("process ").nth(1).unwrap();
+            rest.split(' ').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// Every Linux login has a few processes whose working folder even their owner can't read. They
+/// never work in a project, so they aren't reported.
+#[cfg(unix)]
+#[test]
+fn login_services_are_not_reported() {
+    use aftersweep_core::inuse::proc_dirs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("proc");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(root.join("100")).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    symlink(&work, root.join("100/cwd")).unwrap();
+    let uid = fs::metadata(&root).unwrap().uid();
+    let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service/init.scope");
+    let session = format!("/user.slice/user-{uid}.slice/session-5.scope");
+    // The user's own systemd and its helper; the unprivileged half of an ssh login (named `sshd`
+    // before OpenSSH 9.8), started by the server's root half.
+    hidden_process(&root, 201, "systemd", 1, uid, &manager);
+    hidden_process(&root, 202, "(sd-pam)", 201, uid, &manager);
+    hidden_process(&root, 300, "sshd-session", 1, 0, &session);
+    hidden_process(&root, 301, "sshd-session", 300, uid, &session);
+    hidden_process(&root, 310, "sshd", 1, 0, &session);
+    hidden_process(&root, 311, "sshd", 310, uid, &session);
+    // Two hierarchies, as with cgroup v1.
+    hidden_process(&root, 203, "systemd", 1, uid, &manager);
+    let v1 = format!("4:memory:/user.slice\n1:name=systemd:{manager}\n");
+    fs::write(root.join("203/cgroup"), v1).unwrap();
+    // The server's root halves are reported only because these fake folders belong to the user
+    // running the test; real ones belong to root and are skipped as another user's.
+    let (dirs, problems) = proc_dirs(&root, uid);
+    assert_eq!(dirs, ProcessDirs::Known(vec![work.clone()]));
+    assert_eq!(reported(&problems), vec![300, 310], "{problems:?}");
+    // One whose working folder can be read counts like any other process.
+    fs::remove_file(root.join("201/cwd")).unwrap();
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, root.join("201/cwd")).unwrap();
+    let (dirs, _) = proc_dirs(&root, uid);
+    assert_eq!(dirs, ProcessDirs::Known(vec![elsewhere, work]));
+}
+
+/// Anything that only resembles a login service is still reported: unknown is never clean.
+#[cfg(unix)]
+#[test]
+fn lookalikes_of_login_services_are_still_reported() {
+    use aftersweep_core::inuse::proc_dirs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("proc");
+    fs::create_dir_all(root.join("100")).unwrap();
+    symlink(tmp.path(), root.join("100/cwd")).unwrap();
+    let uid = fs::metadata(&root).unwrap().uid();
+    let other = uid + 1;
+    let slice = format!("/user.slice/user-{uid}.slice");
+    let session = format!("{slice}/session-5.scope");
+    // Named like systemd, but running as an app, in a login session, in another user's manager, or
+    // below the manager's own group.
+    let app = format!("{slice}/user@{uid}.service/app.slice/editor.scope");
+    hidden_process(&root, 401, "systemd", 1, uid, &app);
+    hidden_process(&root, 402, "(sd-pam)", 1, uid, &session);
+    let others = format!("/user.slice/user-{other}.slice/user@{other}.service/init.scope");
+    hidden_process(&root, 403, "systemd", 1, uid, &others);
+    let below = format!("{slice}/user@{uid}.service/init.scope/x");
+    hidden_process(&root, 404, "systemd", 1, uid, &below);
+    // In the manager's group, but not one of its two processes.
+    let manager = format!("{slice}/user@{uid}.service/init.scope");
+    hidden_process(&root, 405, "bash", 201, uid, &manager);
+    // Named like the ssh session, but started by the user's own process, by a root process that
+    // isn't the ssh server, or by one that is gone; and another program the ssh server started.
+    hidden_process(&root, 500, "sshd-session", 1, other, &session);
+    hidden_process(&root, 501, "sshd-session", 500, uid, &session);
+    hidden_process(&root, 510, "cron", 1, 0, &session);
+    hidden_process(&root, 511, "sshd-session", 510, uid, &session);
+    hidden_process(&root, 521, "sshd-session", 9999, uid, &session);
+    hidden_process(&root, 530, "sshd-session", 1, 0, &session);
+    hidden_process(&root, 531, "vim", 530, uid, &session);
+    // Nothing else can be read about it.
+    fs::create_dir_all(root.join("600")).unwrap();
+    fs::write(root.join("600/cwd"), "not a link").unwrap();
+    let (_, problems) = proc_dirs(&root, uid);
+    let expected = vec![
+        401, 402, 403, 404, 405, 500, 501, 510, 511, 521, 530, 531, 600,
+    ];
+    assert_eq!(reported(&problems), expected, "{problems:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn process_folder_is_matched_by_identity_not_text() {
