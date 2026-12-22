@@ -19,8 +19,8 @@ Three things make the current flow painful, and this design fixes all three toge
 
 ## Goals
 
-- The app checks for updates (after asking once) and offers **Install Update**; one click downloads,
-  verifies, replaces and relaunches the app.
+- The app checks for updates (after asking once) and offers **Install Update**, which downloads and
+  verifies the update; **Install and Relaunch** then replaces and relaunches the app.
 - A **Check for Updates…** menu item and a Settings switch for automatic checks.
 - Releases are signed with the maintainer's Developer ID and notarized by Apple, so a downloaded app opens
   without **Open Anyway**, and Full Disk Access survives updates.
@@ -88,7 +88,9 @@ Three things make the current flow painful, and this design fixes all three toge
 - With checks on, Sparkle checks about once a day. When a newer version exists it shows its standard
   window: the version, the release notes, a checkbox "Automatically download and install updates in the
   future" (unticked by default), and **Skip This Version**, **Remind Me Later**, **Install Update**.
-- **Install Update** downloads the update, verifies it, replaces the app and relaunches it.
+- **Install Update** downloads the update and verifies it. Sparkle's standard window then shows **Install and
+  Relaunch**, which replaces the app and relaunches it. With automatic downloads on, the update is already
+  there, so that one button is all the user clicks. (Seen in the end-to-end test, 2026-12-22.)
 - **Aftersweep › Check for Updates…** in the app menu, after About. Clicking it is consent for that one
   check, even before the second-launch question is answered. (My call.)
 - Settings gets a "Check for updates automatically" switch bound to Sparkle's setting. Before the user has

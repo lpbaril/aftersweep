@@ -166,9 +166,9 @@
   - `--agent-trash --help` runs;
   - `/Applications/Aftersweep.app` must not be running.
 - [ ] **Step 5: Launch A** with `open E2E/A/Aftersweep.app`.
-  - The maintainer grants it Full Disk Access in System Settings.
+  - The maintainer grants it Full Disk Access in System Settings. **Quit & Reopen** there may open the copy in `/Applications` instead, because both have the same app ID: quit that copy and open A again.
   - On the second launch, Sparkle asks about automatic checks; answer **Check Automatically**.
-  - Use **Check for Updates…** → the window shows `1.2.0-test.2` and its notes → **Install Update**.
+  - Use **Check for Updates…** → the window shows `1.2.0-test.2` and its notes → **Install Update** → **Install and Relaunch**.
   - Check: the app relaunches as build 91 (`plutil -extract CFBundleVersion raw E2E/A/Aftersweep.app/Contents/Info.plist` = `91`), and the Full Disk Access strip doesn't appear. Only navigation; no Scan result is acted on.
 - [ ] **Step 6: Refusals.**
   - Make the archive at the feed's URL a tampered copy of B (one byte changed with `printf` at an offset inside the zip). Reinstall A, check for updates, and see Sparkle refuse it.
