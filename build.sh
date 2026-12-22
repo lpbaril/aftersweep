@@ -38,14 +38,18 @@ if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ && $BUILD_NUMBE
 fi
 
 # The checks a published app must pass. Prints the first one that fails.
+# Command output is captured before it is searched: with pipefail, a command piped into grep -q can fail only
+# because grep stopped reading at the match.
 check_publishable() {
-  local app=$1
+  local app=$1 signature
   [[ -d $app ]] || { echo "Not publishable: $app doesn't exist." >&2; return 1; }
   codesign --verify --deep --strict "$app" 2>/dev/null \
     || { echo "Not publishable: the code signature of $app doesn't verify." >&2; return 1; }
-  codesign -dvv "$app" 2>&1 | grep -q '^Authority=Developer ID Application:' \
+  signature=$(codesign -dvv "$app" 2>&1) \
+    || { echo "Not publishable: can't read the code signature of $app." >&2; return 1; }
+  grep -q '^Authority=Developer ID Application:' <<<"$signature" \
     || { echo "Not publishable: $app isn't signed with a Developer ID Application certificate." >&2; return 1; }
-  codesign -dv "$app" 2>&1 | grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(([a-z-]+,)*runtime' \
+  grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(([a-z-]+,)*runtime' <<<"$signature" \
     || { echo "Not publishable: $app doesn't use the hardened runtime." >&2; return 1; }
   xcrun stapler validate -q "$app" >/dev/null 2>&1 \
     || { echo "Not publishable: $app has no stapled notarization ticket." >&2; return 1; }
@@ -93,7 +97,8 @@ if [[ $PUBLISH == 1 ]]; then
     || { echo "Can't publish: the release notes file $AFTERSWEEP_RELEASE_NOTES doesn't exist." >&2; exit 1; }
   [[ $AFTERSWEEP_SIGN_IDENTITY == "Developer ID Application:"* ]] \
     || { echo "Can't publish: AFTERSWEEP_SIGN_IDENTITY must be a \"Developer ID Application: …\" identity." >&2; exit 1; }
-  security find-identity -v -p codesigning | grep -Fq "\"$AFTERSWEEP_SIGN_IDENTITY\"" \
+  IDENTITIES=$(security find-identity -v -p codesigning)
+  grep -Fq "\"$AFTERSWEEP_SIGN_IDENTITY\"" <<<"$IDENTITIES" \
     || { echo "Can't publish: the keychain has no valid identity named $AFTERSWEEP_SIGN_IDENTITY." >&2; exit 1; }
   [[ -z ${AFTERSWEEP_SPARKLE_PUBLIC_KEY:-} ]] \
     || { echo "Can't publish: don't set AFTERSWEEP_SPARKLE_PUBLIC_KEY; the key comes from the keychain." >&2; exit 1; }
@@ -252,9 +257,11 @@ else
   check_publishable "$APP"
 
   # The signed app still starts as the agents' helper, and looks for nothing on the build Mac.
-  "$APP/Contents/MacOS/Aftersweep" --agent-trash --help | head -1 | grep -q '^aftersweep-trash: ' \
+  HELPER_USAGE=$("$APP/Contents/MacOS/Aftersweep" --agent-trash --help) || HELPER_USAGE=
+  [[ $HELPER_USAGE == "aftersweep-trash: "* ]] \
     || { echo "The signed app doesn't start as the agents' helper." >&2; exit 1; }
-  if otool -l "$APP/Contents/MacOS/Aftersweep" | grep -Eq 'path (/Applications/|/Library/Developer/)'; then
+  LOAD_COMMANDS=$(otool -l "$APP/Contents/MacOS/Aftersweep")
+  if grep -Eq 'path (/Applications/|/Library/Developer/)' <<<"$LOAD_COMMANDS"; then
     echo "The signed app still has a run path into the build Mac's developer tools." >&2; exit 1
   fi
   zip_app "$APP" "$ZIP"

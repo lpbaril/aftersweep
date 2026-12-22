@@ -94,6 +94,21 @@ jobs:
             echo "An ad-hoc app passed --check-publishable"; exit 1
           fi
           grep -q "isn't signed with a Developer ID Application certificate" publishable.txt
+          # A good app passes, even when codesign is still writing after the line the check looks for. The stand-in
+          # tools answer as they do for a notarized Developer ID app; CI has no certificate to make a real one.
+          mkdir stubs
+          printf '%s\n' '#!/bin/bash' 'case $1 in -d*) ;; *) exit 0 ;; esac' \
+            'echo "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+3 location=embedded" >&2' \
+            'echo "Authority=Developer ID Application: Example (ABCDE12345)" >&2' \
+            'sleep 0.3; echo "Authority=Apple Root CA" >&2 || exit 1; echo "TeamIdentifier=ABCDE12345" >&2' > stubs/codesign
+          printf '#!/bin/bash\nexit 0\n' | tee stubs/xcrun > stubs/spctl
+          chmod +x stubs/*
+          PATH="$PWD/stubs:$PATH" ./build.sh --check-publishable dist/Aftersweep.app
+          rm -r stubs
+          # With pipefail, a command piped into grep -q or head can fail just because the reader stopped early.
+          if grep -nE '\| *(grep +-[A-Za-z]*q|head)' build.sh; then
+            echo "Capture the output first, then search it"; exit 1
+          fi
           # A test build's feed on this Mac gets the local-networking exception; a published one doesn't.
           AFTERSWEEP_FEED_URL=http://127.0.0.1:8123/appcast.xml AFTERSWEEP_SPARKLE_PUBLIC_KEY=$KEY \
             ./build.sh --print-info-plist > loopback.plist
