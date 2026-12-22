@@ -30,8 +30,8 @@ while [[ $# -gt 0 ]]; do
 done
 # The maintainer's settings. Read only when publishing, so other builds never pick up a feed or a version.
 if [[ $PUBLISH == 1 && -f publish.env ]]; then set -a; . ./publish.env; set +a; fi
-VERSION=${AFTERSWEEP_VERSION:-1.1.3}
-BUILD_NUMBER=${AFTERSWEEP_BUILD_NUMBER:-5}
+VERSION=${AFTERSWEEP_VERSION:-1.2.0}
+BUILD_NUMBER=${AFTERSWEEP_BUILD_NUMBER:-6}
 if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ && $BUILD_NUMBER =~ ^[0-9]+$ ]]; then
   echo "Version $VERSION ($BUILD_NUMBER) isn't a version like 1.2.0 with a whole build number." >&2
   exit 1
