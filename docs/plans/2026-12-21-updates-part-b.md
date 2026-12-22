@@ -41,7 +41,7 @@
 2. **Rejected notarization:** when Apple's answer is `Invalid` (or anything but `Accepted`), the run stops and prints `notarytool log`, and no feed is written (Task 2 Step 4).
 3. **Leftover run path:** with the hardened runtime, the app must still start without the absolute Xcode-toolchain run path. `--publish` deletes it, and the signed app's `--agent-trash --help` must still run (Task 2 Step 5).
 4. **Feed rules:** a published build's feed is exactly the GitHub URL, and only test builds may use `http://127.0.0.1`. Any other feed URL or key is refused by `build.sh`, and the app ignores it (Task 1).
-5. **Install safety:** an update archive that is tampered with, or signed with another Sparkle key, is refused by the installed app (Task 4).
+5. **Install safety:** an update archive that is tampered with, or signed with neither the app's Sparkle key nor the maintainer's Developer ID, is refused by the installed app (Task 4). Either signature is enough for Sparkle; the design says why.
 
 ---
 
@@ -172,7 +172,8 @@
   - Check: the app relaunches as build 91 (`plutil -extract CFBundleVersion raw E2E/A/Aftersweep.app/Contents/Info.plist` = `91`), and the Full Disk Access strip doesn't appear. Only navigation; no Scan result is acted on.
 - [ ] **Step 6: Refusals.**
   - Make the archive at the feed's URL a tampered copy of B (one byte changed with `printf` at an offset inside the zip). Reinstall A, check for updates, and see Sparkle refuse it.
-  - Then make a B zip signed by a second key, created only for this test with `generate_keys --account aftersweep-test`; the key is deleted afterwards with `security delete-generic-password -a aftersweep-test`. See Sparkle refuse it too.
+  - Then play a stranger: a copy of B whose `SUPublicEDKey` is a second key, signed ad-hoc, zipped, and signed with that second key (`sign_update --account aftersweep-test`; put the signature and length in the feed). See Sparkle refuse it too. Leaving B's own key in the app would not test this: Sparkle refuses that archive just because the key and the signature don't match.
+  - The second key is created only for this test with `generate_keys --account aftersweep-test` and deleted afterwards with `security delete-generic-password -a aftersweep-test`.
 - [ ] **Step 7: Clean-up.**
   - Stop the server.
   - Quit the test copy, then delete only the `SU*` keys that are not in `E2E/su-before.txt` (`defaults delete io.github.lpbaril.aftersweep <key>`), so the real 1.2.0 still asks on its second launch. Never touch other keys, such as `agentKind`.

@@ -24,8 +24,9 @@ Three things make the current flow painful, and this design fixes all three toge
 - A **Check for Updates…** menu item and a Settings switch for automatic checks.
 - Releases are signed with the maintainer's Developer ID and notarized by Apple, so a downloaded app opens
   without **Open Anyway**, and Full Disk Access survives updates.
-- Every update is verified twice before it is installed: Sparkle's EdDSA signature on the archive and the
-  Developer ID signature on the app.
+- Every release carries two signatures: Sparkle's EdDSA signature on the archive and the Developer ID
+  signature on the app. The installed app accepts an update when either one matches its own (see "Which
+  updates are accepted").
 - The release steps stay one command on the maintainer's Mac.
 
 ## Non-goals
@@ -39,7 +40,8 @@ Three things make the current flow painful, and this design fixes all three toge
 
 - Any network connection before the user agrees to update checks, or any data sent beyond what an update
   check needs (no system profiling, no analytics).
-- Any way to install an update that isn't signed with both the maintainer's Sparkle key and Developer ID.
+- Any way to publish a release that isn't signed with both the maintainer's Sparkle key and Developer ID, or
+  to install an update that is signed with neither.
 - Signing keys or Apple credentials leaving the maintainer's Mac: no keys in the repository, in CI secrets
   or in chat. Claude never types the maintainer's Apple passwords.
 - Pull request checks that start needing the maintainer's certificate.
@@ -127,9 +129,22 @@ Three things make the current flow painful, and this design fixes all three toge
   guard, the release steps end with a check that `releases/latest` is the new Mac release and that the
   feed URL serves a feed naming the new version. (My call.)
 - Archive format stays a zip of the app (as today), so the GitHub download and the update are the same file.
-- My call: don't turn on `SURequireSignedFeed` / `SUVerifyUpdateBeforeExtraction` in this version. With a
-  zip archive they would rule out replacing a lost Sparkle key, which is one of the reasons for the
-  Developer ID. Every archive is still EdDSA-signed and the app inside is Developer ID-signed and notarized.
+
+### Which updates are accepted (decided by the maintainer, 2026-12-22)
+
+- Keep Sparkle's standard rule: an update is installed when the archive is signed with the Sparkle key the
+  installed app knows, **or** the new app is signed by the same Apple developer. Sparkle has no setting that
+  requires both. An earlier version of this document asked for both.
+- Why: the second path is what allows a lost Sparkle key to be replaced. The new app carries the new key, its
+  archive is signed with that key, and the Developer ID vouches for it.
+- The cost: someone who steals only the Sparkle key, or only the Developer ID certificate, could sign an
+  update that the app accepts, if they could also change the feed or the download on GitHub. Both keys stay
+  on the maintainer's Mac.
+- Don't turn on `SURequireSignedFeed` / `SUVerifyUpdateBeforeExtraction`. With a zip archive they would make
+  the Sparkle key mandatory, so a lost key would mean reinstalling by hand, and still not require the
+  Developer ID.
+- `build.sh --publish` is stricter than the app: it writes a feed only for an archive that is EdDSA-signed,
+  with an app inside that is Developer ID-signed and notarized.
 
 ### Signing and notarization
 
@@ -191,7 +206,8 @@ Three things make the current flow painful, and this design fixes all three toge
 - Before publishing 1.2.0, an end-to-end run on the maintainer's Mac: an older Sparkle-enabled build with a
   lower `CFBundleVersion` finds a newer one through a test feed (not the real release), installs it,
   relaunches, keeps Full Disk Access, and Gatekeeper accepts it (`spctl --assess`). Also check that a
-  tampered archive and an archive signed with another key are refused.
+  tampered archive is refused, and so is an app that isn't Developer ID-signed and comes with another
+  Sparkle key.
 - Test copies are unregistered from Launch Services and removed afterwards (`lsregister -u`), so stale
   copies don't confuse macOS.
 
